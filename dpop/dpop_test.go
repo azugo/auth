@@ -15,6 +15,7 @@ import (
 
 	"azugo.io/azugo"
 	"azugo.io/core/cache"
+	"azugo.io/core/http"
 	"github.com/go-quicktest/qt"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/valyala/fasthttp"
@@ -312,6 +313,13 @@ func TestRequestURLWithBasePath(t *testing.T) {
 		qt.Check(t, qt.Equals(string(resp.Body()), "http://test/api/auth/token https://issuer.example/api/auth/token"))
 		fasthttp.ReleaseResponse(resp)
 	}
+
+	// A prefix stripped by a trusted proxy belongs to the public URL, not to the path under baseURL.
+	tc := app.TestClient()
+	resp, err := tc.Get("/api/auth/token", tc.WithHeader(http.HeaderXForwardedPrefix, "/gw"))
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.Equals(string(resp.Body()), "http://test/gw/api/auth/token https://issuer.example/api/auth/token"))
+	fasthttp.ReleaseResponse(resp)
 }
 
 func TestRequestURLKeepsEscapedPath(t *testing.T) {

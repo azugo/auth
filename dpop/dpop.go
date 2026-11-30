@@ -227,7 +227,7 @@ func Credential(header string) (string, bool) {
 // RequestURL returns the public URL of the request without its query, under baseURL when set
 // instead of the one the request was received at.
 func RequestURL(ctx *azugo.Context, baseURL string) string {
-	path := string(ctx.Request().URI().PathOriginal())
+	path := ctx.ForwardedPrefix() + string(ctx.Request().URI().PathOriginal())
 	if path == "" {
 		path = "/"
 	}
