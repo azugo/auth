@@ -236,6 +236,7 @@ func (h *Handler) clientCredentialsGrant(ctx *azugo.Context, proof *auth.DPoPPro
 	}
 
 	scope := ""
+
 	if v, err := ctx.Form.StringOptional("scope"); err != nil {
 		ctx.Error(err)
 
