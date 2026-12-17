@@ -580,6 +580,25 @@ func TestRevokeMFAAndListMethods(t *testing.T) {
 	qt.Check(t, qt.Equals(oe.StatusCode(), 404))
 }
 
+func TestRevokeMFARevokesOtherMFASessions(t *testing.T) {
+	a := newMFATestAuth(t, mfaClient(client.MFAPolicyOptional), mfa.NewMemoryStore())
+
+	plain := loginAs(t, a, alice(""))
+	enrolling := loginAs(t, a, alice(""))
+	seed := enrollTOTP(t, a, enrolling.AccessToken)
+	caller := verifyTOTP(t, a, loginAs(t, a, alice("")), seed)
+
+	qt.Assert(t, qt.IsNil(a.RevokeMFA(context.Background(), caller.AccessToken, totp.DriverName)))
+
+	// The caller's own session stays; the other session that holds the factor is revoked.
+	_, _, err := a.IntrospectToken(context.Background(), caller.AccessToken)
+	qt.Check(t, qt.IsNil(err))
+	_, _, err = a.IntrospectToken(context.Background(), enrolling.AccessToken)
+	qt.Check(t, qt.IsNotNil(err))
+	_, _, err = a.IntrospectToken(context.Background(), plain.AccessToken)
+	qt.Check(t, qt.IsNil(err))
+}
+
 // throttledMFAAuth builds an auth with MaxAttempts=2 and a TOTP-enrolled alice.
 func throttledMFAAuth(t *testing.T) *Auth {
 	t.Helper()

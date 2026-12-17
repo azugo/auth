@@ -601,7 +601,8 @@ func (a *Auth) revokeSession(ctx context.Context, tok string) (UserInfo, *sessio
 	return info, sess, nil
 }
 
-// RevokeMFA removes every enrollment of the caller in method.
+// RevokeMFA removes every enrollment of the caller in method and revokes the caller's other
+// sessions that passed MFA with them.
 func (a *Auth) RevokeMFA(ctx context.Context, tok, method string) error {
 	info, sess, err := a.revokeSession(ctx, tok)
 	if err != nil {
@@ -612,46 +613,80 @@ func (a *Auth) RevokeMFA(ctx context.Context, tok, method string) error {
 		return NewOAuthErrorFrom(err)
 	}
 
-	enrolled, err := mfa.Enrolled(ctx, a.mfaStore, info.ID, method)
-	if err != nil {
+	var enrolled []*mfa.Enrollment
+
+	var sessions []*session.Session
+
+	if err := a.Transaction.Run(ctx, func(ctx context.Context) error {
+		var err error
+
+		if enrolled, err = mfa.Enrolled(ctx, a.mfaStore, info.ID, method); err != nil {
+			return err
+		}
+
+		if len(enrolled) == 0 {
+			return mfa.ErrNotEnrolled
+		}
+
+		for _, e := range enrolled {
+			if err := a.mfaStore.Revoke(ctx, info.ID, e.ID); err != nil && !errors.Is(err, mfa.ErrNotEnrolled) {
+				return err
+			}
+		}
+
+		if sessions, err = a.RevokeMFASessions(ctx, info.ID, sess.ID, enrolled); errors.Is(err, ErrNotSupported) {
+			return nil
+		}
+
+		return err
+	}); err != nil {
 		return NewOAuthErrorFrom(err)
 	}
 
-	if len(enrolled) == 0 {
-		return NewOAuthErrorFrom(mfa.ErrNotEnrolled)
-	}
+	a.DropFederatedHints(ctx, sessions)
 
 	for _, e := range enrolled {
-		if err := a.mfaStore.Revoke(ctx, info.ID, e.ID); err != nil && !errors.Is(err, mfa.ErrNotEnrolled) {
-			return NewOAuthErrorFrom(err)
-		}
-
 		a.emit(ctx, event.Event{Type: event.TypeMFARevoked, UserID: info.ID, ClientID: sess.ClientID, Detail: map[string]any{"method": method, "enrollment_id": e.ID}})
 	}
 
 	return nil
 }
 
-// RevokeMFAEnrollment removes one enrollment of the caller in method.
+// RevokeMFAEnrollment removes one enrollment of the caller in method and revokes the caller's
+// other sessions that passed MFA with it.
 func (a *Auth) RevokeMFAEnrollment(ctx context.Context, tok, method, id string) error {
 	info, sess, err := a.revokeSession(ctx, tok)
 	if err != nil {
 		return err
 	}
 
-	enrolled, err := mfa.Enrolled(ctx, a.mfaStore, info.ID, method)
-	if err != nil {
+	var sessions []*session.Session
+
+	if err := a.Transaction.Run(ctx, func(ctx context.Context) error {
+		enrolled, err := mfa.Enrolled(ctx, a.mfaStore, info.ID, method)
+		if err != nil {
+			return err
+		}
+
+		i := slices.IndexFunc(enrolled, func(e *mfa.Enrollment) bool { return e.ID == id })
+		if i < 0 {
+			return mfa.ErrNotEnrolled
+		}
+
+		if err := a.mfaStore.Revoke(ctx, info.ID, id); err != nil {
+			return err
+		}
+
+		if sessions, err = a.RevokeMFASessions(ctx, info.ID, sess.ID, enrolled[i:i+1]); errors.Is(err, ErrNotSupported) {
+			return nil
+		}
+
+		return err
+	}); err != nil {
 		return NewOAuthErrorFrom(err)
 	}
 
-	if !slices.ContainsFunc(enrolled, func(e *mfa.Enrollment) bool { return e.ID == id }) {
-		return NewOAuthErrorFrom(mfa.ErrNotEnrolled)
-	}
-
-	if err := a.mfaStore.Revoke(ctx, info.ID, id); err != nil {
-		return NewOAuthErrorFrom(err)
-	}
-
+	a.DropFederatedHints(ctx, sessions)
 	a.emit(ctx, event.Event{Type: event.TypeMFARevoked, UserID: info.ID, ClientID: sess.ClientID, Detail: map[string]any{"method": method, "enrollment_id": id}})
 
 	return nil

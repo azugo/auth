@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
 	"azugo.io/auth/client"
 	"azugo.io/auth/event"
+	"azugo.io/auth/mfa"
 	"azugo.io/auth/session"
 	"azugo.io/auth/token"
 
@@ -510,6 +512,44 @@ func (a *Auth) RevokeUserSessions(ctx context.Context, userID, keepSessionID str
 
 	for _, s := range sessions {
 		if s.ID == keepSessionID || !s.Valid() {
+			continue
+		}
+
+		if err := a.sessions.Revoke(ctx, s.ID); err != nil && !errors.Is(err, session.ErrNotFound) {
+			return nil, NewOAuthErrorFrom(err)
+		}
+
+		revoked = append(revoked, s)
+	}
+
+	return revoked, nil
+}
+
+// RevokeMFASessions revokes userID's valid sessions but keepSessionID whose MFA was satisfied by
+// one of enrolled, matched by enrollment ID or, when the method reported none, by method, inside
+// the caller's transaction unit and returns them; the caller passes them to DropFederatedHints
+// once the unit has succeeded. ErrNotSupported when the session store cannot list.
+func (a *Auth) RevokeMFASessions(ctx context.Context, userID, keepSessionID string, enrolled []*mfa.Enrollment) ([]*session.Session, error) {
+	lister, ok := a.sessions.(session.Lister)
+	if !ok {
+		return nil, ErrNotSupported
+	}
+
+	sessions, _, err := lister.List(ctx, userID, nil, nil)
+	if err != nil {
+		return nil, NewOAuthErrorFrom(err)
+	}
+
+	var revoked []*session.Session
+
+	for _, s := range sessions {
+		if s.ID == keepSessionID || !s.Valid() || s.MFAMethod == "" || !slices.ContainsFunc(enrolled, func(e *mfa.Enrollment) bool {
+			if s.MFAEnrollmentID == "" {
+				return e.Method == s.MFAMethod
+			}
+
+			return e.ID == s.MFAEnrollmentID
+		}) {
 			continue
 		}
 
