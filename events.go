@@ -17,7 +17,7 @@ func (s *logEventSink) Emit(ctx context.Context, e event.Event) {
 	actx := azugo.RequestContext(ctx)
 	log := s.auth.Log(ctx).Named("event").WithOptions(zap.AddCallerSkip(2))
 
-	fields := make([]zap.Field, 0, 4+len(e.Detail))
+	fields := make([]zap.Field, 0, 8+len(e.Detail))
 	fields = append(fields, zap.String("event.action", e.Type))
 
 	if e.UserID != "" {
@@ -28,9 +28,23 @@ func (s *logEventSink) Emit(ctx context.Context, e event.Event) {
 		fields = append(fields, zap.String("client.id", e.ClientID))
 	}
 
-	// The request logger already carries source.ip.
-	if e.IP != "" && actx == nil {
-		fields = append(fields, zap.String("source.ip", e.IP))
+	// The request logger already carries source.ip, http.request.id and, when traced, trace.id
+	// and span.id.
+	if actx == nil {
+		for _, f := range []struct{ key, value string }{
+			{"source.ip", e.IP},
+			{"http.request.id", e.RequestID},
+			{"trace.id", e.TraceID},
+			{"span.id", e.SpanID},
+		} {
+			if f.value != "" {
+				fields = append(fields, zap.String(f.key, f.value))
+			}
+		}
+	}
+
+	if e.UserAgent != "" {
+		fields = append(fields, zap.String("user_agent.original", e.UserAgent))
 	}
 
 	for k, v := range e.Detail {

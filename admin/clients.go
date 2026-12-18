@@ -30,6 +30,8 @@ func (op *Operator) ListClients(ctx context.Context, page *paginator.Paginator) 
 		out = append(out, redactClient(cl))
 	}
 
+	op.read(ctx, "clients", "", nil)
+
 	return out, pages, nil
 }
 
@@ -43,6 +45,8 @@ func (op *Operator) Client(ctx context.Context, clientID string) (*client.Client
 	if cl == nil {
 		return nil, client.ErrNotFound
 	}
+
+	op.read(ctx, "client", "", map[string]any{"client_id": clientID})
 
 	return redactClient(cl), nil
 }

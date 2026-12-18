@@ -150,7 +150,7 @@ func (a *Auth) Register(ctx context.Context, in RegisterRequest) (RegisterResult
 		}
 
 		if !ok {
-			a.emit(ctx, event.Event{Type: event.TypeLockout, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"key": "register"}})
+			a.Emit(ctx, event.Event{Type: event.TypeLockout, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"key": "register"}})
 
 			return RegisterResult{}, NewThrottledError(retryAfter)
 		}
@@ -172,7 +172,17 @@ func (a *Auth) Register(ctx context.Context, in RegisterRequest) (RegisterResult
 		}
 	}
 
-	info, err := reg.Register(ctx, RegistrationRequest{Username: in.Username, Password: in.Password, Contacts: in.Contacts, Extra: in.Extra})
+	var info UserInfo
+
+	err = a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
+		var err error
+
+		if info, err = reg.Register(ctx, RegistrationRequest{Username: in.Username, Password: in.Password, Contacts: in.Contacts, Extra: in.Extra}); err != nil {
+			return nil, err
+		}
+
+		return []event.Event{{Type: event.TypeUserRegistered, UserID: info.ID, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"username": in.Username}}}, nil
+	})
 
 	// Only the owner of the verified address learns whether the account was new: a new account
 	// gets the verification secret, the owner of a taken verified address a password reset.
@@ -202,8 +212,6 @@ func (a *Auth) Register(ctx context.Context, in RegisterRequest) (RegisterResult
 		case err != nil:
 			return RegisterResult{}, NewOAuthErrorFrom(err)
 		default:
-			a.emit(ctx, event.Event{Type: event.TypeUserRegistered, UserID: info.ID, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"username": in.Username}})
-
 			preferred, _ := info.PreferredContact(contact.channel)
 
 			address := preferred.Address
@@ -224,8 +232,6 @@ func (a *Auth) Register(ctx context.Context, in RegisterRequest) (RegisterResult
 	if err != nil {
 		return RegisterResult{}, NewOAuthErrorFrom(err)
 	}
-
-	a.emit(ctx, event.Event{Type: event.TypeUserRegistered, UserID: info.ID, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"username": in.Username}})
 
 	if cl.RegistrationPolicy != client.RegistrationPolicySignIn {
 		return RegisterResult{UserID: info.ID}, nil
@@ -285,6 +291,10 @@ func (a *Auth) notifyExistingAccount(ctx context.Context, cl *client.Client, cha
 		ExpiresAt:    now.Add(a.config.PasswordResetTTL),
 	}
 
+	var delivery reset.Delivery
+
+	var budget string
+
 	for _, method := range available {
 		m, err := a.resetMethods.Get(ctx, method)
 		if err != nil {
@@ -293,7 +303,7 @@ func (a *Auth) notifyExistingAccount(ctx context.Context, cl *client.Client, cha
 			continue
 		}
 
-		if a.openResetChallenge(ctx, req, m, method, info); req.ChallengeID != "" {
+		if delivery, budget = a.openResetChallenge(ctx, req, m, method, info); req.ChallengeID != "" {
 			break
 		}
 	}
@@ -302,24 +312,27 @@ func (a *Auth) notifyExistingAccount(ctx context.Context, cl *client.Client, cha
 		return
 	}
 
-	if err := a.resets.Save(ctx, req); err != nil {
-		a.Log(ctx).Error("failed to save password reset request", zap.String("user.id", info.ID), zap.Error(err))
+	err = a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
+		if err := a.resets.Save(ctx, req); err != nil {
+			return nil, err
+		}
 
-		return
-	}
-
-	a.emit(ctx, event.Event{
-		Type:     event.TypePasswordResetRequested,
-		UserID:   info.ID,
-		ClientID: cl.ID,
-		IP:       ip,
-		Detail: map[string]any{
-			"identifier":   address,
-			"method":       req.Method,
-			"delivered":    true,
-			"registration": true,
-		},
+		return []event.Event{{
+			Type:     event.TypePasswordResetRequested,
+			UserID:   info.ID,
+			ClientID: cl.ID,
+			IP:       ip,
+			Detail: map[string]any{
+				"identifier":   address,
+				"method":       req.Method,
+				"delivered":    true,
+				"registration": true,
+			},
+		}}, nil
 	})
+	if a.sendReset(ctx, delivery, budget, err); err != nil {
+		a.Log(ctx).Error("failed to save password reset request", zap.String("user.id", info.ID), zap.Error(err))
+	}
 }
 
 // ChangePassword sets a new password for the session behind the Token.
@@ -352,35 +365,29 @@ func (a *Auth) ChangePassword(ctx context.Context, in PasswordChangeRequest) (Lo
 			return LoginResult{}, NewOAuthErrorFrom(err)
 		}
 
-		var revoked []string
-
 		// The new password and the revocations it asks for are stored together.
-		if err := a.Transaction.Run(ctx, func(ctx context.Context) error {
-			revoked = nil
-
+		if err := a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
 			if err := changer.SetPassword(ctx, sc.sess.UserID, in.NewPassword); err != nil {
-				return err
+				return nil, err
 			}
+
+			changed := event.Event{Type: event.TypePasswordChanged, UserID: sc.sess.UserID, ClientID: sc.client.ID, IP: in.IP, Detail: map[string]any{"forced": true}}
 
 			if !in.RevokeAPIKeys || a.apiKeys == nil {
-				return nil
+				return []event.Event{changed}, nil
 			}
 
-			var err error
+			revoked, err := a.apiKeys.RevokeAll(ctx, sc.sess.UserID)
+			if err != nil {
+				return nil, err
+			}
 
-			revoked, err = a.apiKeys.RevokeAll(ctx, sc.sess.UserID)
-
-			return err
+			return append([]event.Event{changed}, apiKeyRevokedEvents(sc.sess.UserID, sc.client.ID, in.IP, revoked)...), nil
 		}); err != nil {
 			return LoginResult{}, NewOAuthErrorFrom(err)
 		}
 
 		_ = a.UnlockLogin(ctx, sc.sess.UserID)
-		a.emit(ctx, event.Event{Type: event.TypePasswordChanged, UserID: sc.sess.UserID, ClientID: sc.client.ID, IP: in.IP, Detail: map[string]any{"forced": true}})
-
-		for _, id := range revoked {
-			a.emit(ctx, event.Event{Type: event.TypeAPIKeyRevoked, UserID: sc.sess.UserID, ClientID: sc.client.ID, IP: in.IP, Detail: map[string]any{"key_id": id}})
-		}
 
 		return a.advanceSession(ctx, sc, in.ReturnTo, in.BaseURL, in.MountPath)
 	}
@@ -407,32 +414,34 @@ func (a *Auth) ChangePassword(ctx context.Context, in PasswordChangeRequest) (Lo
 
 	var sessions []*session.Session
 
-	var revoked []string
-
 	// The new password and the revocations it asks for are stored together.
-	err = a.Transaction.Run(ctx, func(ctx context.Context) error {
+	err = a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
 		sessions = nil
-		revoked = nil
 
 		err := changer.ChangePassword(ctx, sc.sess.UserID, in.CurrentPassword, in.NewPassword)
 		if err != nil {
-			return err
+			return nil, err
 		}
 
 		// Any other session may be the reason the password is being changed.
 		if !in.KeepOtherSessions {
 			if sessions, err = a.RevokeUserSessions(ctx, sc.sess.UserID, sc.sess.ID); err != nil && !errors.Is(err, ErrNotSupported) {
-				return err
+				return nil, err
 			}
 		}
 
+		changed := event.Event{Type: event.TypePasswordChanged, UserID: sc.sess.UserID, ClientID: sc.client.ID, IP: in.IP}
+
 		if !in.RevokeAPIKeys || a.apiKeys == nil {
-			return nil
+			return []event.Event{changed}, nil
 		}
 
-		revoked, err = a.apiKeys.RevokeAll(ctx, sc.sess.UserID)
+		revoked, err := a.apiKeys.RevokeAll(ctx, sc.sess.UserID)
+		if err != nil {
+			return nil, err
+		}
 
-		return err
+		return append([]event.Event{changed}, apiKeyRevokedEvents(sc.sess.UserID, sc.client.ID, in.IP, revoked)...), nil
 	})
 	if err != nil {
 		mapped := NewOAuthErrorFrom(err)
@@ -451,12 +460,6 @@ func (a *Auth) ChangePassword(ctx context.Context, in PasswordChangeRequest) (Lo
 	a.passThrottle(ctx, keys, identity)
 	_ = a.UnlockLogin(ctx, sc.sess.UserID)
 	a.DropFederatedHints(ctx, sessions)
-
-	a.emit(ctx, event.Event{Type: event.TypePasswordChanged, UserID: sc.sess.UserID, ClientID: sc.client.ID, IP: in.IP})
-
-	for _, id := range revoked {
-		a.emit(ctx, event.Event{Type: event.TypeAPIKeyRevoked, UserID: sc.sess.UserID, ClientID: sc.client.ID, IP: in.IP, Detail: map[string]any{"key_id": id}})
-	}
 
 	res := LoginResult{Status: sc.sess.Status, ACR: sc.sess.ACR, AMR: sc.sess.AMR}
 
@@ -504,4 +507,14 @@ func (a *Auth) UpdateProfile(ctx context.Context, tok string, data map[string]an
 	}
 
 	return nil
+}
+
+// apiKeyRevokedEvents returns one apikey.revoked event per revoked key ID.
+func apiKeyRevokedEvents(userID, clientID, ip string, keyIDs []string) []event.Event {
+	events := make([]event.Event, 0, len(keyIDs))
+	for _, id := range keyIDs {
+		events = append(events, event.Event{Type: event.TypeAPIKeyRevoked, UserID: userID, ClientID: clientID, IP: ip, Detail: map[string]any{"key_id": id}})
+	}
+
+	return events
 }

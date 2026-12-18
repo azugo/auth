@@ -167,12 +167,27 @@ const (
 	InteractionPoll = "poll" // wait for an out-of-band approval, then submit the new password
 )
 
+// Challenge is a challenge opened by Method.Begin.
+type Challenge struct {
+	// ID is stored as the request's ChallengeID; empty means nothing is sent.
+	ID string
+	// Data is returned to the caller.
+	Data map[string]any
+	// Delivery sends the challenge once the request is stored; nil when nothing is sent.
+	Delivery Delivery
+}
+
+// Delivery sends an opened challenge to the user.
+type Delivery interface {
+	// Send hands the challenge over without waiting for it to arrive.
+	Send(ctx context.Context)
+}
+
 // Method is one way for a user to prove ownership of the account being reset.
 type Method interface {
-	// Begin opens a challenge for the account behind request, e.g. sends a code or a link built
-	// from req.ID, or ErrUnavailable when the account lacks what the method needs. An empty
-	// challengeID means nothing was sent.
-	Begin(ctx context.Context, req *Request, info contract.UserInfo) (challengeID string, data map[string]any, err error)
+	// Begin opens a challenge for the account behind request, e.g. a code or a link built from
+	// req.ID, without sending it, or ErrUnavailable when the account lacks what the method needs.
+	Begin(ctx context.Context, req *Request, info contract.UserInfo) (Challenge, error)
 	// Verify evaluates response against request ChallengeID.
 	Verify(ctx context.Context, req *Request, info contract.UserInfo, response map[string]any) (VerifyResult, error)
 }
@@ -233,24 +248,34 @@ type secretMethod struct {
 	generate    func() (string, error)
 }
 
-func (m *secretMethod) Begin(ctx context.Context, req *Request, info contract.UserInfo) (string, map[string]any, error) {
+func (m *secretMethod) Begin(_ context.Context, req *Request, info contract.UserInfo) (Challenge, error) {
 	if !m.deliver.Available(info) {
-		return "", nil, ErrUnavailable
+		return Challenge{}, ErrUnavailable
 	}
 
 	secret, err := m.generate()
 	if err != nil {
-		return "", nil, err
+		return Challenge{}, err
 	}
 
-	// The challenge is live before the secret leaves, and the response does not wait for it.
 	sent := *req
 
-	go func() {
-		_ = m.deliver.Deliver(context.WithoutCancel(ctx), info, &sent, secret)
-	}()
+	return Challenge{ID: hashSecret(req.ID, secret), Delivery: &secretDelivery{deliver: m.deliver, info: info, req: &sent, secret: secret}}, nil
+}
 
-	return hashSecret(req.ID, secret), nil, nil
+// secretDelivery hands a generated secret to its Deliverer.
+type secretDelivery struct {
+	deliver Deliverer
+	info    contract.UserInfo
+	req     *Request
+	secret  string
+}
+
+// Send delivers the secret in the background so the response does not wait for it.
+func (d *secretDelivery) Send(ctx context.Context) {
+	go func() {
+		_ = d.deliver.Deliver(context.WithoutCancel(ctx), d.info, d.req, d.secret)
+	}()
 }
 
 func (m *secretMethod) Verify(_ context.Context, req *Request, _ contract.UserInfo, response map[string]any) (VerifyResult, error) {

@@ -218,18 +218,22 @@ func (a *Auth) AuthorizationCodeGrant(ctx context.Context, in AuthorizationCodeG
 	case errors.Is(err, code.ErrReplayed) && rec != nil:
 		// RFC 6749 §4.1.2: revoke the tokens issued from the replayed code
 		if rec.ClientID == cl.ID && rec.IssuedTokenID != "" {
-			var err error
-			if cl.AccessTokenType == client.AccessTokenTypeJWT {
-				err = a.denied.Deny(ctx, rec.IssuedTokenID, time.Until(rec.IssuedTokenExpiresAt))
-			} else {
-				err = a.jti.Revoke(ctx, rec.IssuedTokenID)
-			}
+			if err := a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
+				var err error
+				if cl.AccessTokenType == client.AccessTokenTypeJWT {
+					err = a.denied.Deny(ctx, rec.IssuedTokenID, time.Until(rec.IssuedTokenExpiresAt))
+				} else {
+					err = a.jti.Revoke(ctx, rec.IssuedTokenID)
+				}
 
-			if err != nil {
+				if err != nil {
+					return nil, err
+				}
+
+				return []event.Event{{Type: event.TypeTokenRevoked, UserID: rec.UserID, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"reason": "authorization code replayed"}}}, nil
+			}); err != nil {
 				return TokenResult{}, NewOAuthErrorFrom(err)
 			}
-
-			a.emit(ctx, event.Event{Type: event.TypeTokenRevoked, UserID: rec.UserID, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"reason": "authorization code replayed"}})
 		}
 
 		return TokenResult{}, NewOAuthError(http.StatusBadRequest, ErrCodeInvalidGrant, "invalid authorization code")
@@ -299,7 +303,7 @@ func (a *Auth) AuthorizationCodeGrant(ctx context.Context, in AuthorizationCodeG
 		res.IDToken = idToken
 	}
 
-	a.emit(ctx, event.Event{Type: event.TypeTokenIssued, UserID: sess.UserID, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"grant_type": client.GrantTypeAuthorizationCode}})
+	a.Emit(ctx, event.Event{Type: event.TypeTokenIssued, UserID: sess.UserID, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"grant_type": client.GrantTypeAuthorizationCode}})
 
 	return res, nil
 }
@@ -361,7 +365,7 @@ func (a *Auth) ClientCredentialsGrant(ctx context.Context, in ClientCredentialsG
 		return TokenResult{}, err
 	}
 
-	a.emit(ctx, event.Event{Type: event.TypeTokenIssued, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"grant_type": client.GrantTypeClientCredentials}})
+	a.Emit(ctx, event.Event{Type: event.TypeTokenIssued, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"grant_type": client.GrantTypeClientCredentials}})
 
 	return TokenResult{
 		AccessToken: at,

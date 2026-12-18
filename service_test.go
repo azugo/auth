@@ -15,6 +15,7 @@ import (
 
 	"azugo.io/auth/client"
 	"azugo.io/auth/contract"
+	"azugo.io/auth/event"
 	"azugo.io/auth/session"
 	"azugo.io/auth/token"
 
@@ -761,4 +762,36 @@ func TestSessionIdleTTLMustExceedAccessTokenTTL(t *testing.T) {
 
 	_, err = New(newApp(t), cfg, stubUsers{}, session.NewMemoryStore(), client.NewMemoryRegistry())
 	qt.Check(t, qt.IsNil(err))
+}
+
+func TestRevokeSessionKeepsHintWhenUnitFails(t *testing.T) {
+	sink := &failingTxSink{Sink: event.Discard(), err: errors.New("outbox down")}
+	tx := TransactorFunc(func(ctx context.Context, fn func(context.Context) error) error { return fn(ctx) })
+	a := newServiceTestAuth(t, &client.Client{
+		ID: "spa", GrantTypes: []string{client.GrantTypePassword},
+		AllowedAuthMethods: []string{client.AuthMethodPassword}, ResponseMode: client.ResponseModeJSON,
+	}, Transactor(tx), Events(sink))
+
+	login, err := a.Login(context.Background(), LoginRequest{Credentials: ClientCredentials{ClientID: "spa"}, Username: "alice", Password: "secret123"})
+	qt.Assert(t, qt.IsNil(err))
+
+	_, sess, err := a.IntrospectToken(context.Background(), login.AccessToken)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.IsNil(setSynced(context.Background(), a.fedIDTokens, sess.ID, "idt", cache.TTL[string](time.Hour))))
+
+	// A unit that fails keeps the hint for the session it did not revoke.
+	_, err = a.RevokeSession(context.Background(), "u1", sess.ID)
+	qt.Assert(t, qt.ErrorIs(err, sink.err))
+
+	idt, _ := a.fedIDTokens.Get(context.Background(), sess.ID)
+	qt.Check(t, qt.Equals(idt, "idt"))
+
+	// A committed one drops it.
+	sink.err = nil
+
+	_, err = a.RevokeSession(context.Background(), "u1", sess.ID)
+	qt.Assert(t, qt.IsNil(err))
+
+	idt, _ = a.fedIDTokens.Get(context.Background(), sess.ID)
+	qt.Check(t, qt.Equals(idt, ""))
 }

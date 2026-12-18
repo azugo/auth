@@ -4,11 +4,11 @@ go 1.26.0
 
 require (
 	azugo.io/auth v0.0.0
-	azugo.io/azugo v0.52.2
+	azugo.io/azugo v0.53.0
 	azugo.io/core v0.52.2
-	azugo.io/templ v0.52.0
+	azugo.io/templ v0.53.0
 	github.com/a-h/templ v0.3.1118
-	github.com/boombuler/barcode v1.1.0
+	github.com/boombuler/barcode v1.2.0
 	github.com/go-quicktest/qt v1.102.0
 	github.com/goccy/go-json v0.12.0
 	github.com/joho/godotenv v1.5.1

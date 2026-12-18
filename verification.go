@@ -273,7 +273,7 @@ func (c *contactStep) send(ctx context.Context, info UserInfo, address, clientID
 	}
 
 	if !ok {
-		a.emit(ctx, event.Event{Type: event.TypeLockout, UserID: info.ID, ClientID: clientID, Detail: map[string]any{"key": "contact-send", "channel": c.channel}})
+		a.Emit(ctx, event.Event{Type: event.TypeLockout, UserID: info.ID, ClientID: clientID, Detail: map[string]any{"key": "contact-send", "channel": c.channel}})
 
 		return nil, NewThrottledError(retryAfter)
 	}
@@ -323,7 +323,7 @@ func (c *contactStep) open(ctx context.Context, info UserInfo, address, clientID
 	}
 
 	if !ok {
-		a.emit(ctx, event.Event{Type: event.TypeLockout, UserID: info.ID, ClientID: clientID, Detail: map[string]any{"key": "contact-delivery", "channel": c.channel}})
+		a.Emit(ctx, event.Event{Type: event.TypeLockout, UserID: info.ID, ClientID: clientID, Detail: map[string]any{"key": "contact-delivery", "channel": c.channel}})
 
 		return nil, NewThrottledError(retryAfter)
 	}
@@ -332,14 +332,25 @@ func (c *contactStep) open(ctx context.Context, info UserInfo, address, clientID
 	ttl := a.config.ContactVerificationTTL
 	req := &reset.Request{ID: id, UserID: info.ID, Identifier: address, ClientID: clientID, Method: c.Name(), CreatedAt: now, ExpiresAt: now.Add(ttl)}
 
-	if req.ChallengeID, req.Data, err = c.method.Begin(ctx, req, info); err != nil {
+	challenge, err := c.method.Begin(ctx, req, info)
+	if err != nil {
 		_ = a.deliveries.Refund(ctx, delivery)
 
 		return nil, err
 	}
 
+	req.ChallengeID = challenge.ID
+	req.Data = challenge.Data
+
+	// The secret leaves only once the request it answers is stored.
 	if err := a.verifications.Save(ctx, c.channel, req); err != nil {
+		_ = a.deliveries.Refund(ctx, delivery)
+
 		return nil, err
+	}
+
+	if challenge.Delivery != nil {
+		challenge.Delivery.Send(ctx)
 	}
 
 	return req, nil
@@ -360,7 +371,13 @@ func (c *contactStep) complete(ctx context.Context, req *reset.Request, ip strin
 
 	verifier, _ := a.users.(ContactVerifier)
 
-	err := verifier.VerifyContact(ctx, req.UserID, c.channel, req.Identifier)
+	err := a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
+		if err := verifier.VerifyContact(ctx, req.UserID, c.channel, req.Identifier); err != nil {
+			return nil, err
+		}
+
+		return []event.Event{{Type: event.TypeContactVerified, UserID: req.UserID, ClientID: req.ClientID, IP: ip, Detail: map[string]any{"channel": c.channel, "address": req.Identifier}}}, nil
+	})
 
 	// Another account proved the address first.
 	if errors.Is(err, ErrUserAlreadyExists) {
@@ -377,8 +394,6 @@ func (c *contactStep) complete(ctx context.Context, req *reset.Request, ip strin
 
 		return NewOAuthErrorFrom(err)
 	}
-
-	a.emit(ctx, event.Event{Type: event.TypeContactVerified, UserID: req.UserID, ClientID: req.ClientID, IP: ip, Detail: map[string]any{"channel": c.channel, "address": req.Identifier}})
 
 	return nil
 }

@@ -12,21 +12,32 @@ import (
 
 // ListIdentities returns userID's linked external identities; an empty providerName returns all.
 func (op *Operator) ListIdentities(ctx context.Context, userID, providerName string, page *paginator.Paginator) ([]*provider.IdentityLink, *paginator.Paginator, error) {
-	return op.adm.auth.ListIdentities(ctx, userID, providerName, page)
+	links, pages, err := op.adm.auth.ListIdentities(ctx, userID, providerName, page)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	op.read(ctx, "identities", userID, nil)
+
+	return links, pages, nil
 }
 
 // UnlinkIdentity removes one of userID's linked external identities.
 func (op *Operator) UnlinkIdentity(ctx context.Context, userID, linkID string) error {
 	store := op.adm.auth.Identities()
 	if store == nil {
-		return ErrNotSupported
+		return op.failed(ctx, event.TypeIdentityUnlinked, userID, map[string]any{"link_id": linkID}, ErrNotSupported)
 	}
 
-	if err := store.Unlink(ctx, userID, linkID); err != nil {
-		return err
-	}
+	if err := op.audited(ctx, func(ctx context.Context) ([]event.Event, error) {
+		if err := store.Unlink(ctx, userID, linkID); err != nil {
+			return nil, err
+		}
 
-	op.emit(ctx, event.Event{Type: event.TypeIdentityUnlinked, UserID: userID, Detail: map[string]any{"link_id": linkID}})
+		return []event.Event{{Type: event.TypeIdentityUnlinked, UserID: userID, Detail: map[string]any{"link_id": linkID}}}, nil
+	}); err != nil {
+		return op.failed(ctx, event.TypeIdentityUnlinked, userID, map[string]any{"link_id": linkID}, err)
+	}
 
 	return nil
 }
@@ -35,18 +46,16 @@ func (op *Operator) UnlinkIdentity(ctx context.Context, userID, linkID string) e
 func (op *Operator) UnlinkIdentities(ctx context.Context, userID string) error {
 	store := op.adm.auth.Identities()
 	if store == nil {
-		return ErrNotSupported
+		return op.failed(ctx, event.TypeIdentityUnlinked, userID, nil, ErrNotSupported)
 	}
 
-	var unlinked []*provider.IdentityLink
-
-	if err := op.adm.auth.Transaction.Run(ctx, func(ctx context.Context) error {
+	if err := op.audited(ctx, func(ctx context.Context) ([]event.Event, error) {
 		links, _, err := store.List(ctx, userID, "", nil)
 		if err != nil {
-			return err
+			return nil, err
 		}
 
-		unlinked = make([]*provider.IdentityLink, 0, len(links))
+		events := make([]event.Event, 0, len(links))
 
 		for _, l := range links {
 			err := store.Unlink(ctx, userID, l.ID)
@@ -55,19 +64,15 @@ func (op *Operator) UnlinkIdentities(ctx context.Context, userID string) error {
 			}
 
 			if err != nil {
-				return err
+				return nil, err
 			}
 
-			unlinked = append(unlinked, l)
+			events = append(events, event.Event{Type: event.TypeIdentityUnlinked, UserID: userID, Detail: map[string]any{"link_id": l.ID, "provider": l.Provider}})
 		}
 
-		return nil
+		return events, nil
 	}); err != nil {
-		return err
-	}
-
-	for _, l := range unlinked {
-		op.emit(ctx, event.Event{Type: event.TypeIdentityUnlinked, UserID: userID, Detail: map[string]any{"link_id": l.ID, "provider": l.Provider}})
+		return op.failed(ctx, event.TypeIdentityUnlinked, userID, nil, err)
 	}
 
 	return nil

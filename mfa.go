@@ -195,7 +195,7 @@ func (a *Auth) settleMFA(ctx context.Context, sc *stepContext, m mfa.Method, v m
 		return LoginResult{}, NewOAuthError(http.StatusBadRequest, ErrCodeInvalidGrant, "mfa verification failed")
 	}
 
-	a.emit(ctx, event.Event{Type: event.TypeMFASuccess, UserID: sc.sess.UserID, ClientID: sc.client.ID, IP: in.IP, Detail: detail})
+	a.Emit(ctx, event.Event{Type: event.TypeMFASuccess, UserID: sc.sess.UserID, ClientID: sc.client.ID, IP: in.IP, Detail: detail})
 
 	sc.sess.MFAMethod = sc.state.Method
 	sc.sess.MFAEnrollmentID = v.EnrollmentID
@@ -219,7 +219,7 @@ func (a *Auth) settleFactor(ctx context.Context, userID, clientID, ip string, v 
 		return v.Result, nil
 	case mfa.VerifyDenied:
 		a.failThrottle(ctx, keys)
-		a.emit(ctx, event.Event{Type: event.TypeMFAFailure, UserID: userID, ClientID: clientID, IP: ip, Detail: detail})
+		a.Emit(ctx, event.Event{Type: event.TypeMFAFailure, UserID: userID, ClientID: clientID, IP: ip, Detail: detail})
 
 		return v.Result, nil
 	case mfa.VerifyApproved:
@@ -515,7 +515,7 @@ func (a *Auth) FinishMFAEnroll(ctx context.Context, in MFAEnrollRequest) (MFAEnr
 	if err != nil {
 		if errors.Is(err, mfa.ErrInvalidResponse) {
 			a.failThrottle(ctx, keys)
-			a.emit(ctx, event.Event{Type: event.TypeMFAFailure, UserID: sc.sess.UserID, ClientID: sc.client.ID, IP: in.IP, Detail: detail})
+			a.Emit(ctx, event.Event{Type: event.TypeMFAFailure, UserID: sc.sess.UserID, ClientID: sc.client.ID, IP: in.IP, Detail: detail})
 		} else {
 			a.refundThrottle(ctx, keys)
 		}
@@ -530,22 +530,27 @@ func (a *Auth) FinishMFAEnroll(ctx context.Context, in MFAEnrollRequest) (MFAEnr
 		return MFAEnrollResult{}, NewOAuthErrorFrom(err)
 	}
 
-	// Request strings may alias a transport buffer; the enrollment outlives the request.
-	if err := a.mfaStore.Enroll(ctx, &mfa.Enrollment{
-		ID:        id,
-		UserID:    sc.sess.UserID,
-		Method:    strings.Clone(in.Method),
-		Label:     strings.Clone(in.Label),
-		Secret:    secret,
-		CreatedAt: time.Now(),
+	detail["enrollment_id"] = id
+
+	if err := a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
+		// Request strings may alias a transport buffer; the enrollment outlives the request.
+		if err := a.mfaStore.Enroll(ctx, &mfa.Enrollment{
+			ID:        id,
+			UserID:    sc.sess.UserID,
+			Method:    strings.Clone(in.Method),
+			Label:     strings.Clone(in.Label),
+			Secret:    secret,
+			CreatedAt: time.Now(),
+		}); err != nil {
+			return nil, err
+		}
+
+		return []event.Event{{Type: event.TypeMFAEnrolled, UserID: sc.sess.UserID, ClientID: sc.client.ID, IP: in.IP, Detail: detail}}, nil
 	}); err != nil {
 		return MFAEnrollResult{}, NewOAuthErrorFrom(err)
 	}
 
-	detail["enrollment_id"] = id
-
 	_ = deleteSynced(ctx, a.enrollments, key)
-	a.emit(ctx, event.Event{Type: event.TypeMFAEnrolled, UserID: sc.sess.UserID, ClientID: sc.client.ID, IP: in.IP, Detail: detail})
 
 	// The session proved it holds the new factor, which counts as passing one; a backup
 	// method proves nothing.
@@ -613,41 +618,38 @@ func (a *Auth) RevokeMFA(ctx context.Context, tok, method string) error {
 		return NewOAuthErrorFrom(err)
 	}
 
-	var enrolled []*mfa.Enrollment
-
 	var sessions []*session.Session
 
-	if err := a.Transaction.Run(ctx, func(ctx context.Context) error {
-		var err error
-
-		if enrolled, err = mfa.Enrolled(ctx, a.mfaStore, info.ID, method); err != nil {
-			return err
+	if err := a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
+		enrolled, err := mfa.Enrolled(ctx, a.mfaStore, info.ID, method)
+		if err != nil {
+			return nil, err
 		}
 
 		if len(enrolled) == 0 {
-			return mfa.ErrNotEnrolled
+			return nil, mfa.ErrNotEnrolled
 		}
+
+		events := make([]event.Event, 0, len(enrolled))
 
 		for _, e := range enrolled {
 			if err := a.mfaStore.Revoke(ctx, info.ID, e.ID); err != nil && !errors.Is(err, mfa.ErrNotEnrolled) {
-				return err
+				return nil, err
 			}
+
+			events = append(events, event.Event{Type: event.TypeMFARevoked, UserID: info.ID, ClientID: sess.ClientID, Detail: map[string]any{"method": method, "enrollment_id": e.ID}})
 		}
 
-		if sessions, err = a.RevokeMFASessions(ctx, info.ID, sess.ID, enrolled); errors.Is(err, ErrNotSupported) {
-			return nil
+		if sessions, err = a.RevokeMFASessions(ctx, info.ID, sess.ID, enrolled); err != nil && !errors.Is(err, ErrNotSupported) {
+			return nil, err
 		}
 
-		return err
+		return events, nil
 	}); err != nil {
 		return NewOAuthErrorFrom(err)
 	}
 
 	a.DropFederatedHints(ctx, sessions)
-
-	for _, e := range enrolled {
-		a.emit(ctx, event.Event{Type: event.TypeMFARevoked, UserID: info.ID, ClientID: sess.ClientID, Detail: map[string]any{"method": method, "enrollment_id": e.ID}})
-	}
 
 	return nil
 }
@@ -662,32 +664,31 @@ func (a *Auth) RevokeMFAEnrollment(ctx context.Context, tok, method, id string) 
 
 	var sessions []*session.Session
 
-	if err := a.Transaction.Run(ctx, func(ctx context.Context) error {
+	if err := a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
 		enrolled, err := mfa.Enrolled(ctx, a.mfaStore, info.ID, method)
 		if err != nil {
-			return err
+			return nil, err
 		}
 
 		i := slices.IndexFunc(enrolled, func(e *mfa.Enrollment) bool { return e.ID == id })
 		if i < 0 {
-			return mfa.ErrNotEnrolled
+			return nil, mfa.ErrNotEnrolled
 		}
 
 		if err := a.mfaStore.Revoke(ctx, info.ID, id); err != nil {
-			return err
+			return nil, err
 		}
 
-		if sessions, err = a.RevokeMFASessions(ctx, info.ID, sess.ID, enrolled[i:i+1]); errors.Is(err, ErrNotSupported) {
-			return nil
+		if sessions, err = a.RevokeMFASessions(ctx, info.ID, sess.ID, enrolled[i:i+1]); err != nil && !errors.Is(err, ErrNotSupported) {
+			return nil, err
 		}
 
-		return err
+		return []event.Event{{Type: event.TypeMFARevoked, UserID: info.ID, ClientID: sess.ClientID, Detail: map[string]any{"method": method, "enrollment_id": id}}}, nil
 	}); err != nil {
 		return NewOAuthErrorFrom(err)
 	}
 
 	a.DropFederatedHints(ctx, sessions)
-	a.emit(ctx, event.Event{Type: event.TypeMFARevoked, UserID: info.ID, ClientID: sess.ClientID, Detail: map[string]any{"method": method, "enrollment_id": id}})
 
 	return nil
 }

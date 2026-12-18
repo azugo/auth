@@ -109,6 +109,32 @@ issuer identifier (`aud`).
   `middleware.Introspection(a, ...)`, which checks DPoP proofs;
   `middleware.RequireAuth(...)` halts the chain for an anonymous request, optionally redirecting
   (`middleware.RedirectTo`, `middleware.ReturnTo`) instead of returning a JSON 401.
+* Audit events (`auth.Events(sink)`, default: a structured log record) carry `RequestID`,
+  `UserAgent`, `TraceID` and `SpanID` when emitted during a request; the trace context needs the
+  `azugo.io/opentelemetry` middleware. `a.Emit(ctx, e)` sends your own events the same way.
+  Change events are recorded with their change: a sink that also implements `event.TxSink` gets
+  them inside the `Transactor` transaction (e.g. to write an outbox), and `a.RunAudited(ctx, fn)`
+  does the same for your own changes; wrap your own transaction that calls auth services in it so
+  a plain sink only gets their events once it commits. `event.NewBuffered(batchSink)` adds batching and retry for
+  sink outages.
+* `azugo.io/auth/admin` - optional operator surface for other users' accounts, sessions, MFA
+  enrollments, linked identities, API keys and (read-only) clients. `admin.New(a)` builds it;
+  `adm.As(admin.Actor{ID, IP})` returns an `Operator` whose changes emit audit events with
+  `Detail["actor"]`, and whose failed changes emit `admin.failure` (`action`, `error`); pass
+  `admin.AuditReads()` to `admin.New` to also emit `admin.read` for every read of another user's
+  data. `admin.Bind(router, "/api/admin", adm, admin.Scope("admin"))` (exactly the bare `admin`
+  scope; `admin:read` does not pass) mounts the
+  HTTP endpoints behind `middleware.Auth`, `middleware.RequireAuth` and, per endpoint,
+  `admin.Authorize(a, authz, action)` with its `admin.Action` (403 and an `admin.denied` event when
+  the `admin.Authorizer` refuses; also usable in front of your own admin routes);
+  `admin.Scopes{admin.ActionListUsers: "admin:read", admin.ActionDisableUser: "admin", ...}`
+  requires a scope per action and denies the ones it does not list; an
+  endpoint is mounted only when its store or `UserDirectory` / `UserStateDirectory` /
+  `UserLocker` / `PasswordResetForcer` / `PasswordResetter` / `ClientLister` capability is present.
+  `POST /users/{id}/password-reset` sends the user a reset link (`a.DeliverPasswordReset`; link
+  methods only, the reset is never shown to the admin) and `GET /users/{id}/security` answers
+  `a.AccountSecurity(ctx, userID)`: password state (with an `auth.PasswordHolder` user provider),
+  MFA enrollments and linked identities.
 
 A handler of your own that calls the services verifies the DPoP binding once per request the same
 way: `middleware.Auth` or `middleware.DPoP` in front and `a.ReadSessionToken(ctx)` inside, or no

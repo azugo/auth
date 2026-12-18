@@ -68,26 +68,32 @@ func (a *Auth) RevokeToken(ctx context.Context, in RevokeTokenRequest) error {
 
 		// An access token revokes only itself
 		if claims.Type != token.TypeSessionCookie {
-			if err := a.jti.Revoke(ctx, claims.TokenID); err != nil {
+			if err := a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
+				if err := a.jti.Revoke(ctx, claims.TokenID); err != nil {
+					return nil, err
+				}
+
+				return []event.Event{{Type: event.TypeTokenRevoked, UserID: sess.UserID, ClientID: cl.ID, IP: in.IP}}, nil
+			}); err != nil {
 				return NewOAuthErrorFrom(err)
 			}
-
-			a.emit(ctx, event.Event{Type: event.TypeTokenRevoked, UserID: sess.UserID, ClientID: cl.ID, IP: in.IP})
 
 			return nil
 		}
 
-		if err := a.Transaction.Run(ctx, func(ctx context.Context) error {
+		if err := a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
 			if err := a.sessions.Revoke(ctx, sess.ID); err != nil && !errors.Is(err, session.ErrNotFound) {
-				return err
+				return nil, err
 			}
 
-			return a.jti.Revoke(ctx, claims.TokenID)
+			if err := a.jti.Revoke(ctx, claims.TokenID); err != nil {
+				return nil, err
+			}
+
+			return []event.Event{{Type: event.TypeSessionRevoked, UserID: sess.UserID, ClientID: cl.ID, IP: in.IP}}, nil
 		}); err != nil {
 			return NewOAuthErrorFrom(err)
 		}
-
-		a.emit(ctx, event.Event{Type: event.TypeSessionRevoked, UserID: sess.UserID, ClientID: cl.ID, IP: in.IP})
 
 		return nil
 	}
@@ -107,11 +113,15 @@ func (a *Auth) RevokeToken(ctx context.Context, in RevokeTokenRequest) error {
 		return nil //nolint:nilerr
 	}
 
-	if err := a.denied.Deny(ctx, claims.TokenID, time.Until(time.Unix(claims.ExpiresAt, 0))); err != nil {
+	if err := a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
+		if err := a.denied.Deny(ctx, claims.TokenID, time.Until(time.Unix(claims.ExpiresAt, 0))); err != nil {
+			return nil, err
+		}
+
+		return []event.Event{{Type: event.TypeTokenRevoked, UserID: claims.Subject, ClientID: cl.ID, IP: in.IP}}, nil
+	}); err != nil {
 		return NewOAuthErrorFrom(err)
 	}
-
-	a.emit(ctx, event.Event{Type: event.TypeTokenRevoked, UserID: claims.Subject, ClientID: cl.ID, IP: in.IP})
 
 	return nil
 }

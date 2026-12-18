@@ -158,14 +158,14 @@ func (a *Auth) Login(ctx context.Context, in LoginRequest) (LoginResult, error) 
 			a.refundThrottle(ctx, keys)
 		}
 
-		a.emit(ctx, event.Event{Type: event.TypeLoginFailure, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"username": in.Username}})
+		a.Emit(ctx, event.Event{Type: event.TypeLoginFailure, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"username": in.Username}})
 
 		return LoginResult{}, NewOAuthErrorFrom(err)
 	}
 
 	a.passThrottle(ctx, keys, identity)
 
-	a.emit(ctx, event.Event{Type: event.TypeLoginSuccess, UserID: info.ID, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"username": in.Username}})
+	a.Emit(ctx, event.Event{Type: event.TypeLoginSuccess, UserID: info.ID, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"username": in.Username}})
 
 	sess := &session.Session{
 		UserID:   info.ID,
@@ -467,9 +467,32 @@ func (a *Auth) ListSessions(ctx context.Context, userID string, filter *session.
 	return lister.List(ctx, userID, filter, page)
 }
 
-// RevokeSession revokes sessionID after verifying it belongs to userID and returns it, or nil when
-// it was already revoked, expired or gone.
+// RevokeSession revokes sessionID after verifying it belongs to userID, records session.revoked,
+// and returns it, or nil when it was already revoked, expired or gone.
 func (a *Auth) RevokeSession(ctx context.Context, userID, sessionID string) (*session.Session, error) {
+	var sess *session.Session
+
+	if err := a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
+		var err error
+
+		if sess, err = a.RevokeUserSession(ctx, userID, sessionID); err != nil || sess == nil {
+			return nil, err
+		}
+
+		return []event.Event{{Type: event.TypeSessionRevoked, UserID: sess.UserID, ClientID: sess.ClientID, Detail: map[string]any{"session_id": sess.ID}}}, nil
+	}); err != nil {
+		return nil, err
+	}
+
+	_ = deleteSynced(ctx, a.fedIDTokens, sessionID)
+
+	return sess, nil
+}
+
+// RevokeUserSession revokes sessionID after verifying it belongs to userID inside the caller's
+// transaction unit and returns it, or nil when it was already revoked, expired or gone; the caller
+// passes it to DropFederatedHints once the unit has succeeded.
+func (a *Auth) RevokeUserSession(ctx context.Context, userID, sessionID string) (*session.Session, error) {
 	sess, err := a.sessions.Get(ctx, sessionID)
 
 	switch {
@@ -488,8 +511,6 @@ func (a *Auth) RevokeSession(ctx context.Context, userID, sessionID string) (*se
 			return nil, NewOAuthErrorFrom(err)
 		}
 	}
-
-	_ = deleteSynced(ctx, a.fedIDTokens, sessionID)
 
 	return sess, nil
 }

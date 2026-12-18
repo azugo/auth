@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -80,14 +81,16 @@ func (a *Auth) resetMethodsFor(ctx context.Context, cl *client.Client) ([]string
 	return slices.DeleteFunc(names, func(n string) bool { return !slices.Contains(cl.AllowedPasswordResetMethods, n) }), nil
 }
 
-func (a *Auth) openResetChallenge(ctx context.Context, req *reset.Request, m reset.Method, method string, info UserInfo) {
+// openResetChallenge opens a challenge on req with m and returns its delivery and the mail budget
+// key it spent, both empty when nothing is to be sent; see sendReset.
+func (a *Auth) openResetChallenge(ctx context.Context, req *reset.Request, m reset.Method, method string, info UserInfo) (reset.Delivery, string) {
 	req.Method = method
 	req.ChallengeID = ""
 	req.Data = nil
 	req.Approved = false
 
 	if info.ID == "" {
-		return
+		return nil, ""
 	}
 
 	// On a channel the library verifies only verified addresses may be used, the primary first
@@ -117,13 +120,13 @@ func (a *Auth) openResetChallenge(ctx context.Context, req *reset.Request, m res
 	}
 
 	if ok, _, err := a.throttle.Allow(ctx, mail); err != nil || !ok {
-		return
+		return nil, ""
 	}
 
-	challengeID, data, err := m.Begin(ctx, req, info)
+	c, err := m.Begin(ctx, req, info)
 
-	// Only a challenge that went out counts as a mail.
-	if err != nil || challengeID == "" {
+	// Only a challenge that goes out counts as a mail.
+	if err != nil || c.ID == "" {
 		_ = a.throttle.Refund(ctx, mail)
 	}
 
@@ -132,11 +135,33 @@ func (a *Auth) openResetChallenge(ctx context.Context, req *reset.Request, m res
 			a.Log(ctx).Error("failed to open password reset challenge", zap.String("user.id", req.UserID), zap.String("method", method), zap.Error(err))
 		}
 
+		return nil, ""
+	}
+
+	req.ChallengeID = c.ID
+	req.Data = c.Data
+
+	if c.ID == "" {
+		return c.Delivery, ""
+	}
+
+	return c.Delivery, mail
+}
+
+// sendReset sends delivery once its request is stored, or refunds the mail budget spent on it
+// when storing failed with err.
+func (a *Auth) sendReset(ctx context.Context, delivery reset.Delivery, budget string, err error) {
+	if err != nil {
+		if budget != "" {
+			_ = a.throttle.Refund(ctx, budget)
+		}
+
 		return
 	}
 
-	req.ChallengeID = challengeID
-	req.Data = data
+	if delivery != nil {
+		delivery.Send(ctx)
+	}
 }
 
 func resetResult(req *reset.Request, m reset.Method, available []string) PasswordResetResult {
@@ -212,14 +237,20 @@ func (a *Auth) RequestPasswordReset(ctx context.Context, in PasswordResetRequest
 	}
 
 	req.UserID = info.ID
-	a.openResetChallenge(ctx, req, m, method, info)
+	delivery, budget := a.openResetChallenge(ctx, req, m, method, info)
 
-	if err := a.resets.Save(ctx, req); err != nil {
+	err = a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
+		if err := a.resets.Save(ctx, req); err != nil {
+			return nil, err
+		}
+
+		detail := map[string]any{"identifier": in.Identifier, "method": method, "delivered": req.ChallengeID != ""}
+
+		return []event.Event{{Type: event.TypePasswordResetRequested, UserID: req.UserID, ClientID: cl.ID, IP: in.IP, Detail: detail}}, nil
+	})
+	if a.sendReset(ctx, delivery, budget, err); err != nil {
 		return PasswordResetResult{}, NewOAuthErrorFrom(err)
 	}
-
-	detail := map[string]any{"identifier": in.Identifier, "method": method, "delivered": req.ChallengeID != ""}
-	a.emit(ctx, event.Event{Type: event.TypePasswordResetRequested, UserID: req.UserID, ClientID: cl.ID, IP: in.IP, Detail: detail})
 
 	return resetResult(req, m, available), nil
 }
@@ -289,9 +320,10 @@ func (a *Auth) BeginPasswordReset(ctx context.Context, in PasswordResetStepReque
 		}
 	}
 
-	a.openResetChallenge(ctx, req, m, method, info)
+	delivery, mail := a.openResetChallenge(ctx, req, m, method, info)
 
-	if err := a.resets.Update(ctx, req); err != nil {
+	err = a.resets.Update(ctx, req)
+	if a.sendReset(ctx, delivery, mail, err); err != nil {
 		return PasswordResetResult{}, NewOAuthErrorFrom(err)
 	}
 
@@ -338,7 +370,7 @@ func (a *Auth) PasswordResetStatus(ctx context.Context, in PasswordResetStepRequ
 		}
 	case reset.VerifyDenied:
 		_, _ = a.resets.Consume(ctx, req.ID)
-		a.emit(ctx, event.Event{Type: event.TypePasswordResetFailure, UserID: req.UserID, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"method": req.Method}})
+		a.Emit(ctx, event.Event{Type: event.TypePasswordResetFailure, UserID: req.UserID, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"method": req.Method}})
 
 		return PasswordResetResult{}, NewOAuthError(http.StatusBadRequest, ErrCodeInvalidGrant, "password reset was denied")
 	case reset.VerifyPending:
@@ -420,7 +452,7 @@ func (a *Auth) ResetPassword(ctx context.Context, in PasswordResetConfirmRequest
 		switch v {
 		case reset.VerifyDenied:
 			a.failThrottle(ctx, keys)
-			a.emit(ctx, event.Event{Type: event.TypePasswordResetFailure, UserID: info.ID, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"method": req.Method}})
+			a.Emit(ctx, event.Event{Type: event.TypePasswordResetFailure, UserID: info.ID, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"method": req.Method}})
 
 			return LoginResult{}, NewOAuthError(http.StatusBadRequest, ErrCodeInvalidGrant, "invalid password reset response")
 		case reset.VerifyPending:
@@ -450,27 +482,26 @@ func (a *Auth) ResetPassword(ctx context.Context, in PasswordResetConfirmRequest
 	var sessions []*session.Session
 
 	// The new password and the revocations it implies are stored together.
-	if err := a.Transaction.Run(ctx, func(ctx context.Context) error {
+	if err := a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
 		sessions = nil
 
 		if err := resetter.ResetPassword(ctx, info.ID, in.NewPassword); err != nil {
-			return err
+			return nil, err
 		}
 
 		// Whoever held the old password may hold a session too, a parked step included.
 		var err error
 
 		if sessions, err = a.RevokeUserSessions(ctx, info.ID, ""); err != nil && !errors.Is(err, ErrNotSupported) {
-			return err
+			return nil, err
 		}
 
-		return nil
+		return []event.Event{{Type: event.TypePasswordReset, UserID: info.ID, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"method": req.Method}}}, nil
 	}); err != nil {
 		return LoginResult{}, NewOAuthErrorFrom(err)
 	}
 
 	_ = a.UnlockLogin(ctx, info.ID)
-	a.emit(ctx, event.Event{Type: event.TypePasswordReset, UserID: info.ID, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"method": req.Method}})
 	a.DropFederatedHints(ctx, sessions)
 
 	sess := &session.Session{
@@ -481,4 +512,118 @@ func (a *Auth) ResetPassword(ctx context.Context, in PasswordResetConfirmRequest
 	}
 
 	return a.startSession(ctx, sess, cl, jkt, acrRequest{}, in.ReturnTo, in.BaseURL, in.MountPath)
+}
+
+// PasswordResetDelivery carries a reset opened on the user's behalf, e.g. by an administrator.
+type PasswordResetDelivery struct {
+	UserID string
+	// ClientID is the client the user completes the reset and signs in with.
+	ClientID string
+	// Method selects a link reset method; empty = the first link method of the client that
+	// reaches the account.
+	Method string
+	// IP is the client address recorded on the event.
+	IP string
+	// Detail is added to the password.reset_requested event.
+	Detail map[string]any
+}
+
+// DeliverPasswordReset opens a reset for the account that only its owner can complete: just a
+// link method qualifies, as its delivered link carries the request, and the reset_token is never
+// returned. It returns the method used, or reset.ErrUnavailable when none could deliver, the
+// account's reset mail budget included.
+func (a *Auth) DeliverPasswordReset(ctx context.Context, in PasswordResetDelivery) (string, error) {
+	if _, ok := a.users.(PasswordResetter); !ok {
+		return "", ErrNotSupported
+	}
+
+	cl, err := a.clients.GetClient(ctx, in.ClientID)
+	if err != nil {
+		return "", NewOAuthErrorFrom(err)
+	}
+
+	if cl == nil {
+		return "", NewOAuthErrorFrom(client.ErrNotFound)
+	}
+
+	if !cl.GrantTypeAllowed(client.GrantTypePassword) || !cl.AuthMethodAllowed(client.AuthMethodPassword) {
+		return "", NewOAuthError(http.StatusBadRequest, ErrCodeUnauthorizedClient, "client is not allowed to use the password grant")
+	}
+
+	available, err := a.resetMethodsFor(ctx, cl)
+	if err != nil {
+		return "", NewOAuthErrorFrom(err)
+	}
+
+	if in.Method != "" {
+		if !slices.Contains(available, in.Method) {
+			return "", NewOAuthError(http.StatusBadRequest, ErrCodeInvalidRequest, "password reset method is not available")
+		}
+
+		available = []string{in.Method}
+	}
+
+	info, err := a.users.GetUser(ctx, in.UserID)
+	if err != nil {
+		return "", NewOAuthErrorFrom(err)
+	}
+
+	id, err := newJTI()
+	if err != nil {
+		return "", NewOAuthErrorFrom(err)
+	}
+
+	now := time.Now()
+	req := &reset.Request{ID: id, UserID: info.ID, Identifier: info.ID, ClientID: cl.ID, CreatedAt: now, ExpiresAt: now.Add(a.config.PasswordResetTTL)}
+
+	var delivery reset.Delivery
+
+	var budget string
+
+	for _, method := range available {
+		m, err := a.resetMethods.Get(ctx, method)
+		if err != nil {
+			if in.Method != "" {
+				return "", NewOAuthErrorFrom(err)
+			}
+
+			a.Log(ctx).Error("failed to load password reset method", zap.String("method", method), zap.Error(err))
+
+			continue
+		}
+
+		if reset.MethodInteraction(m) != reset.InteractionLink {
+			if in.Method != "" {
+				return "", NewOAuthError(http.StatusBadRequest, ErrCodeInvalidRequest, "password reset method does not deliver a link")
+			}
+
+			continue
+		}
+
+		if delivery, budget = a.openResetChallenge(ctx, req, m, method, info); req.ChallengeID != "" {
+			break
+		}
+	}
+
+	if req.ChallengeID == "" {
+		return "", NewOAuthErrorFrom(reset.ErrUnavailable)
+	}
+
+	err = a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
+		if err := a.resets.Save(ctx, req); err != nil {
+			return nil, err
+		}
+
+		detail := make(map[string]any, len(in.Detail)+2)
+		maps.Copy(detail, in.Detail)
+		detail["method"] = req.Method
+		detail["delivered"] = true
+
+		return []event.Event{{Type: event.TypePasswordResetRequested, UserID: info.ID, ClientID: cl.ID, IP: in.IP, Detail: detail}}, nil
+	})
+	if a.sendReset(ctx, delivery, budget, err); err != nil {
+		return "", NewOAuthErrorFrom(err)
+	}
+
+	return req.Method, nil
 }

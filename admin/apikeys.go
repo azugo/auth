@@ -34,6 +34,8 @@ func (op *Operator) ListAPIKeys(ctx context.Context, userID string, filter *apik
 		out = append(out, &cp)
 	}
 
+	op.read(ctx, "apikeys", userID, nil)
+
 	return out, pages, nil
 }
 
@@ -42,37 +44,41 @@ func (op *Operator) ListAPIKeys(ctx context.Context, userID string, filter *apik
 func (op *Operator) RevokeAPIKey(ctx context.Context, userID, keyID string) error {
 	store := op.adm.auth.APIKeys()
 	if store == nil {
-		return ErrNotSupported
+		return op.failed(ctx, event.TypeAPIKeyRevoked, userID, map[string]any{"key_id": keyID}, ErrNotSupported)
 	}
 
 	if userID == "" {
-		return apikey.ErrNotFound
+		return op.failed(ctx, event.TypeAPIKeyRevoked, userID, map[string]any{"key_id": keyID}, apikey.ErrNotFound)
 	}
 
 	key, err := store.Get(ctx, keyID)
 	if err != nil {
-		return err
+		return op.failed(ctx, event.TypeAPIKeyRevoked, userID, map[string]any{"key_id": keyID}, err)
 	}
 
 	if key.UserID != userID || key.Subject != nil {
-		return apikey.ErrNotFound
+		return op.failed(ctx, event.TypeAPIKeyRevoked, userID, map[string]any{"key_id": keyID}, apikey.ErrNotFound)
 	}
 
 	if key.RevokedAt != nil {
 		return nil
 	}
 
-	err = store.Revoke(ctx, keyID)
-	if errors.Is(err, apikey.ErrNotFound) {
-		// A concurrent revoke already did it.
-		return nil
-	}
+	if err := op.audited(ctx, func(ctx context.Context) ([]event.Event, error) {
+		err := store.Revoke(ctx, keyID)
+		if errors.Is(err, apikey.ErrNotFound) {
+			// A concurrent revoke already did it.
+			return nil, nil
+		}
 
-	if err != nil {
-		return err
-	}
+		if err != nil {
+			return nil, err
+		}
 
-	op.emit(ctx, event.Event{Type: event.TypeAPIKeyRevoked, UserID: userID, ClientID: key.ClientID, Detail: map[string]any{"key_id": keyID}})
+		return []event.Event{{Type: event.TypeAPIKeyRevoked, UserID: userID, ClientID: key.ClientID, Detail: map[string]any{"key_id": keyID}}}, nil
+	}); err != nil {
+		return op.failed(ctx, event.TypeAPIKeyRevoked, userID, map[string]any{"key_id": keyID}, err)
+	}
 
 	return nil
 }

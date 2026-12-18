@@ -125,10 +125,16 @@ func TestLinkMethod(t *testing.T) {
 
 	qt.Check(t, qt.Equals(MethodInteraction(m), InteractionLink))
 
-	challenge, data, err := m.Begin(ctx, req, contract.UserInfo{ID: "u1"})
+	c, err := m.Begin(ctx, req, contract.UserInfo{ID: "u1"})
 	qt.Assert(t, qt.IsNil(err))
-	qt.Check(t, qt.IsNil(data))
+	qt.Check(t, qt.IsNil(c.Data))
 
+	// Nothing leaves before the delivery is sent.
+	qt.Check(t, qt.HasLen(rec.secrets, 0))
+
+	c.Delivery.Send(ctx)
+
+	challenge := c.ID
 	secret := rec.secret(t)
 	qt.Check(t, qt.IsTrue(challenge != "" && challenge != secret))
 	qt.Check(t, qt.HasLen(secret, 43))
@@ -151,7 +157,7 @@ func TestLinkMethod(t *testing.T) {
 
 	// An unavailable channel surfaces as such, before anything is generated.
 	rec.unavailable = true
-	_, _, err = m.Begin(ctx, req, contract.UserInfo{ID: "u1"})
+	_, err = m.Begin(ctx, req, contract.UserInfo{ID: "u1"})
 	qt.Check(t, qt.IsTrue(errors.Is(err, ErrUnavailable)))
 	qt.Check(t, qt.HasLen(rec.secrets, 0))
 }
@@ -164,9 +170,12 @@ func TestCodeMethod(t *testing.T) {
 
 	qt.Check(t, qt.Equals(MethodInteraction(m), InteractionCode))
 
-	challenge, _, err := m.Begin(ctx, req, contract.UserInfo{ID: "u1"})
+	c, err := m.Begin(ctx, req, contract.UserInfo{ID: "u1"})
 	qt.Assert(t, qt.IsNil(err))
 
+	c.Delivery.Send(ctx)
+
+	challenge := c.ID
 	code := rec.secret(t)
 	qt.Assert(t, qt.HasLen(code, 6))
 

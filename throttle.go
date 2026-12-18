@@ -30,7 +30,7 @@ func (a *Auth) checkThrottle(ctx context.Context, keys []string, clientID, ip st
 
 		if !ok {
 			a.refundThrottle(ctx, keys[:i])
-			a.emit(ctx, event.Event{Type: event.TypeLockout, ClientID: clientID, IP: ip, Detail: map[string]any{"key": key}})
+			a.Emit(ctx, event.Event{Type: event.TypeLockout, ClientID: clientID, IP: ip, Detail: map[string]any{"key": key}})
 
 			return NewThrottledError(retryAfter)
 		}

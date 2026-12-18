@@ -206,6 +206,12 @@ type PasswordChanger interface {
 	SetPassword(ctx context.Context, userID, newPassword string) error
 }
 
+// PasswordHolder is an optional UserProvider extension reporting whether an account has a
+// password, e.g. false for an account created through an external IdP.
+type PasswordHolder interface {
+	HasPassword(ctx context.Context, userID string) (bool, error)
+}
+
 // PasswordResetter is an optional UserProvider extension for resetting a forgotten password.
 // Proving ownership of the account is the job of the configured reset methods.
 type PasswordResetter interface {

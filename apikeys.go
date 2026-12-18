@@ -174,14 +174,18 @@ func (a *Auth) RotateSubjectAPIKey(ctx context.Context, typ, identifier, ip stri
 		return APIKeyResult{}, err
 	}
 
-	if err := a.apiKeys.Rotate(ctx, key.ID, hash, now); err != nil {
+	if err := a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
+		if err := a.apiKeys.Rotate(ctx, key.ID, hash, now); err != nil {
+			return nil, err
+		}
+
+		return []event.Event{{Type: event.TypeAPIKeyRotated, ClientID: key.ClientID, IP: ip, Detail: map[string]any{"key_id": key.ID, "subject": key.Subject}}}, nil
+	}); err != nil {
 		return APIKeyResult{}, NewOAuthErrorFrom(err)
 	}
 
 	key.Hash = hash
 	key.RotatedAt = &now
-
-	a.emit(ctx, event.Event{Type: event.TypeAPIKeyRotated, ClientID: key.ClientID, IP: ip, Detail: map[string]any{"key_id": key.ID, "subject": key.Subject}})
 
 	return APIKeyResult{Key: key, Token: tok}, nil
 }
@@ -198,17 +202,21 @@ func (a *Auth) RevokeSubjectAPIKey(ctx context.Context, typ, identifier, ip stri
 		return err
 	}
 
-	err = a.apiKeys.Revoke(ctx, key.ID)
-	if errors.Is(err, apikey.ErrNotFound) {
-		// A concurrent revoke already did it.
-		return nil
-	}
+	if err := a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
+		err := a.apiKeys.Revoke(ctx, key.ID)
+		if errors.Is(err, apikey.ErrNotFound) {
+			// A concurrent revoke already did it.
+			return nil, nil
+		}
 
-	if err != nil {
+		if err != nil {
+			return nil, err
+		}
+
+		return []event.Event{{Type: event.TypeAPIKeyRevoked, ClientID: key.ClientID, IP: ip, Detail: map[string]any{"key_id": key.ID, "subject": key.Subject}}}, nil
+	}); err != nil {
 		return NewOAuthErrorFrom(err)
 	}
-
-	a.emit(ctx, event.Event{Type: event.TypeAPIKeyRevoked, ClientID: key.ClientID, IP: ip, Detail: map[string]any{"key_id": key.ID, "subject": key.Subject}})
 
 	return nil
 }
@@ -255,11 +263,15 @@ func (a *Auth) issueAPIKey(ctx context.Context, key *apikey.Key, ip string) (API
 	key.ID = id
 	key.Hash = hash
 
-	if err := a.apiKeys.Create(ctx, key); err != nil {
+	if err := a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
+		if err := a.apiKeys.Create(ctx, key); err != nil {
+			return nil, err
+		}
+
+		return []event.Event{{Type: event.TypeAPIKeyCreated, UserID: key.UserID, ClientID: key.ClientID, IP: ip, Detail: map[string]any{"key_id": id, "name": key.Name, "scope": key.Scope, "subject": key.Subject}}}, nil
+	}); err != nil {
 		return APIKeyResult{}, NewOAuthErrorFrom(err)
 	}
-
-	a.emit(ctx, event.Event{Type: event.TypeAPIKeyCreated, UserID: key.UserID, ClientID: key.ClientID, IP: ip, Detail: map[string]any{"key_id": id, "name": key.Name, "scope": key.Scope, "subject": key.Subject}})
 
 	return APIKeyResult{Key: key, Token: tok}, nil
 }
@@ -283,14 +295,18 @@ func (a *Auth) RotateAPIKey(ctx context.Context, in APIKeyRequest) (APIKeyResult
 		return APIKeyResult{}, err
 	}
 
-	if err := a.apiKeys.Rotate(ctx, key.ID, hash, now); err != nil {
+	if err := a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
+		if err := a.apiKeys.Rotate(ctx, key.ID, hash, now); err != nil {
+			return nil, err
+		}
+
+		return []event.Event{{Type: event.TypeAPIKeyRotated, UserID: info.ID, ClientID: info.ClientID, IP: in.IP, Detail: map[string]any{"key_id": key.ID}}}, nil
+	}); err != nil {
 		return APIKeyResult{}, NewOAuthErrorFrom(err)
 	}
 
 	key.Hash = hash
 	key.RotatedAt = &now
-
-	a.emit(ctx, event.Event{Type: event.TypeAPIKeyRotated, UserID: info.ID, ClientID: info.ClientID, IP: in.IP, Detail: map[string]any{"key_id": key.ID}})
 
 	return APIKeyResult{Key: key, Token: tok}, nil
 }
@@ -347,17 +363,21 @@ func (a *Auth) RevokeAPIKey(ctx context.Context, in APIKeyRequest) error {
 		return nil
 	}
 
-	err = a.apiKeys.Revoke(ctx, in.ID)
-	if errors.Is(err, apikey.ErrNotFound) {
-		// A concurrent revoke already did it.
-		return nil
-	}
+	if err := a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
+		err := a.apiKeys.Revoke(ctx, in.ID)
+		if errors.Is(err, apikey.ErrNotFound) {
+			// A concurrent revoke already did it.
+			return nil, nil
+		}
 
-	if err != nil {
+		if err != nil {
+			return nil, err
+		}
+
+		return []event.Event{{Type: event.TypeAPIKeyRevoked, UserID: info.ID, ClientID: info.ClientID, IP: in.IP, Detail: map[string]any{"key_id": key.ID}}}, nil
+	}); err != nil {
 		return NewOAuthErrorFrom(err)
 	}
-
-	a.emit(ctx, event.Event{Type: event.TypeAPIKeyRevoked, UserID: info.ID, ClientID: info.ClientID, IP: in.IP, Detail: map[string]any{"key_id": key.ID}})
 
 	return nil
 }

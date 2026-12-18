@@ -11,21 +11,38 @@ import (
 
 // ListSessions returns userID's sessions, ordered by LastSeen descending.
 func (op *Operator) ListSessions(ctx context.Context, userID string, filter *session.Filter, page *paginator.Paginator) ([]*session.Session, *paginator.Paginator, error) {
-	return op.adm.auth.ListSessions(ctx, userID, filter, page)
+	sessions, pages, err := op.adm.auth.ListSessions(ctx, userID, filter, page)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	op.read(ctx, "sessions", userID, nil)
+
+	return sessions, pages, nil
 }
 
 // RevokeSession revokes one of userID's sessions; another user's session is not found, and an
 // already revoked, expired or unknown one is a no-op without an event, as stores may delete
 // revoked sessions.
 func (op *Operator) RevokeSession(ctx context.Context, userID, sessionID string) error {
-	sess, err := op.adm.auth.RevokeSession(ctx, userID, sessionID)
-	if err != nil {
-		return err
+	var revoked []*session.Session
+
+	if err := op.audited(ctx, func(ctx context.Context) ([]event.Event, error) {
+		revoked = nil
+
+		sess, err := op.adm.auth.RevokeUserSession(ctx, userID, sessionID)
+		if err != nil || sess == nil {
+			return nil, err
+		}
+
+		revoked = []*session.Session{sess}
+
+		return sessionRevokedEvents(revoked), nil
+	}); err != nil {
+		return op.failed(ctx, event.TypeSessionRevoked, userID, map[string]any{"session_id": sessionID}, err)
 	}
 
-	if sess != nil {
-		op.emit(ctx, event.Event{Type: event.TypeSessionRevoked, UserID: userID, ClientID: sess.ClientID, Detail: map[string]any{"session_id": sessionID}})
-	}
+	op.adm.auth.DropFederatedHints(ctx, revoked)
 
 	return nil
 }
@@ -34,17 +51,19 @@ func (op *Operator) RevokeSession(ctx context.Context, userID, sessionID string)
 func (op *Operator) RevokeSessions(ctx context.Context, userID string) ([]string, error) {
 	var revoked []*session.Session
 
-	if err := op.adm.auth.Transaction.Run(ctx, func(ctx context.Context) error {
+	if err := op.audited(ctx, func(ctx context.Context) ([]event.Event, error) {
 		var err error
 
-		revoked, err = op.adm.auth.RevokeUserSessions(ctx, userID, "")
+		if revoked, err = op.adm.auth.RevokeUserSessions(ctx, userID, ""); err != nil {
+			return nil, err
+		}
 
-		return err
+		return sessionRevokedEvents(revoked), nil
 	}); err != nil {
-		return nil, err
+		return nil, op.failed(ctx, event.TypeSessionRevoked, userID, nil, err)
 	}
 
-	op.sessionsRevoked(ctx, revoked)
+	op.adm.auth.DropFederatedHints(ctx, revoked)
 
 	ids := make([]string, 0, len(revoked))
 	for _, s := range revoked {
@@ -54,12 +73,12 @@ func (op *Operator) RevokeSessions(ctx context.Context, userID string) ([]string
 	return ids, nil
 }
 
-// sessionsRevoked drops the federated hints of sessions revoked in a succeeded unit and emits one
-// session.revoked event each.
-func (op *Operator) sessionsRevoked(ctx context.Context, sessions []*session.Session) {
-	op.adm.auth.DropFederatedHints(ctx, sessions)
-
+// sessionRevokedEvents returns one session.revoked event per revoked session.
+func sessionRevokedEvents(sessions []*session.Session) []event.Event {
+	events := make([]event.Event, 0, len(sessions))
 	for _, s := range sessions {
-		op.emit(ctx, event.Event{Type: event.TypeSessionRevoked, UserID: s.UserID, ClientID: s.ClientID, Detail: map[string]any{"session_id": s.ID}})
+		events = append(events, event.Event{Type: event.TypeSessionRevoked, UserID: s.UserID, ClientID: s.ClientID, Detail: map[string]any{"session_id": s.ID}})
 	}
+
+	return events
 }

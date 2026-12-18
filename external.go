@@ -160,7 +160,7 @@ func (a *Auth) beginExternal(ctx context.Context, p provider.Provider, st extern
 		}
 
 		if !ok {
-			a.emit(ctx, event.Event{Type: event.TypeLockout, ClientID: st.ClientID, IP: ip, Detail: map[string]any{"key": "extstart"}})
+			a.Emit(ctx, event.Event{Type: event.TypeLockout, ClientID: st.ClientID, IP: ip, Detail: map[string]any{"key": "extstart"}})
 
 			return RedirectResult{}, NewThrottledError(retryAfter)
 		}
@@ -259,14 +259,14 @@ func (a *Auth) ExternalCallback(ctx context.Context, in ExternalCallbackRequest)
 
 	tokens, err := p.Exchange(ctx, in.Code, st.CodeVerifier, st.Nonce)
 	if err != nil {
-		a.emit(ctx, event.Event{Type: event.TypeLoginFailure, ClientID: st.ClientID, IP: in.IP, Detail: map[string]any{"provider": in.Provider}})
+		a.Emit(ctx, event.Event{Type: event.TypeLoginFailure, ClientID: st.ClientID, IP: in.IP, Detail: map[string]any{"provider": in.Provider}})
 
 		return ExternalCallbackResult{}, NewOAuthError(http.StatusBadRequest, ErrCodeInvalidGrant, "external token exchange failed")
 	}
 
 	info, err := a.mapExternalClaims(ctx, cfg, in.Provider, tokens.RawClaims)
 	if err != nil {
-		a.emit(ctx, event.Event{Type: event.TypeLoginFailure, ClientID: st.ClientID, IP: in.IP, Detail: map[string]any{"provider": in.Provider}})
+		a.Emit(ctx, event.Event{Type: event.TypeLoginFailure, ClientID: st.ClientID, IP: in.IP, Detail: map[string]any{"provider": in.Provider}})
 
 		return ExternalCallbackResult{}, NewOAuthError(http.StatusBadRequest, ErrCodeInvalidGrant, "external identity rejected")
 	}
@@ -458,31 +458,40 @@ func (a *Auth) resolveExternalUser(ctx context.Context, providerName string, inf
 		return UserInfo{}, errors.New("external login requires an ExternalUserProvider when no identity link matches")
 	}
 
-	resolved, err := resolver.FindOrCreateUser(ctx, providerName, info)
-	if err != nil {
-		return UserInfo{}, err
-	}
+	var resolved UserInfo
 
-	resolved.AMR = mergeAMR(resolved.AMR, info.AMR)
-	info = resolved
+	// The user and the link to it are stored together.
+	if err := a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
+		var err error
 
-	if a.identities != nil {
-		email, _ := info.PreferredContact(ChannelEmail)
+		if resolved, err = resolver.FindOrCreateUser(ctx, providerName, info); err != nil {
+			return nil, err
+		}
+
+		if a.identities == nil {
+			return nil, nil
+		}
+
+		email, _ := resolved.PreferredContact(ChannelEmail)
 
 		if err := a.identities.Link(ctx, &provider.IdentityLink{
-			UserID:   info.ID,
+			UserID:   resolved.ID,
 			Provider: providerName,
 			Subject:  subject,
 			Email:    email.Address,
 			LinkedAt: time.Now(),
 		}); err != nil {
-			return UserInfo{}, err
+			return nil, err
 		}
 
-		a.emit(ctx, event.Event{Type: event.TypeIdentityLinked, UserID: info.ID, Detail: map[string]any{"provider": providerName, "subject": subject}})
+		return []event.Event{{Type: event.TypeIdentityLinked, UserID: resolved.ID, Detail: map[string]any{"provider": providerName, "subject": subject}}}, nil
+	}); err != nil {
+		return UserInfo{}, err
 	}
 
-	return info, nil
+	resolved.AMR = mergeAMR(resolved.AMR, info.AMR)
+
+	return resolved, nil
 }
 
 func (a *Auth) linkExternalIdentity(ctx context.Context, userID, providerName string, info UserInfo, ip string) (*provider.IdentityLink, error) {
@@ -517,27 +526,35 @@ func (a *Auth) linkExternalIdentity(ctx context.Context, userID, providerName st
 			return nil, NewOAuthErrorFrom(provider.ErrIdentityLinked)
 		}
 
-		if err := a.Transaction.Run(ctx, func(ctx context.Context) error {
+		if err := a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
 			if err := a.identities.Unlink(ctx, existing.UserID, existing.ID); err != nil {
-				return err
+				return nil, err
 			}
 
-			return a.identities.Link(ctx, link)
+			if err := a.identities.Link(ctx, link); err != nil {
+				return nil, err
+			}
+
+			return []event.Event{
+				{Type: event.TypeIdentityUnlinked, UserID: existing.UserID, IP: ip, Detail: map[string]any{"provider": providerName, "subject": info.ID}},
+				{Type: event.TypeIdentityLinked, UserID: userID, IP: ip, Detail: map[string]any{"provider": providerName, "subject": info.ID}},
+			}, nil
 		}); err != nil {
 			return nil, NewOAuthErrorFrom(err)
 		}
 
-		a.emit(ctx, event.Event{Type: event.TypeIdentityUnlinked, UserID: existing.UserID, IP: ip, Detail: map[string]any{"provider": providerName, "subject": info.ID}})
-		a.emit(ctx, event.Event{Type: event.TypeIdentityLinked, UserID: userID, IP: ip, Detail: map[string]any{"provider": providerName, "subject": info.ID}})
-
 		return link, nil
 	}
 
-	if err := a.identities.Link(ctx, link); err != nil {
+	if err := a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
+		if err := a.identities.Link(ctx, link); err != nil {
+			return nil, err
+		}
+
+		return []event.Event{{Type: event.TypeIdentityLinked, UserID: userID, IP: ip, Detail: map[string]any{"provider": providerName, "subject": info.ID}}}, nil
+	}); err != nil {
 		return nil, NewOAuthErrorFrom(err)
 	}
-
-	a.emit(ctx, event.Event{Type: event.TypeIdentityLinked, UserID: userID, IP: ip, Detail: map[string]any{"provider": providerName, "subject": info.ID}})
 
 	return link, nil
 }
@@ -569,7 +586,7 @@ func (a *Auth) finalizeExternalLogin(ctx context.Context, st externalState, base
 		}
 	}
 
-	a.emit(ctx, event.Event{Type: event.TypeLoginSuccess, UserID: info.ID, ClientID: cl.ID, IP: ip, Detail: map[string]any{"provider": st.Provider}})
+	a.Emit(ctx, event.Event{Type: event.TypeLoginSuccess, UserID: info.ID, ClientID: cl.ID, IP: ip, Detail: map[string]any{"provider": st.Provider}})
 
 	return res, nil
 }
@@ -749,11 +766,15 @@ func (a *Auth) UnlinkIdentity(ctx context.Context, userID, linkID string) error 
 		return ErrNotSupported
 	}
 
-	if err := a.identities.Unlink(ctx, userID, linkID); err != nil {
+	if err := a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
+		if err := a.identities.Unlink(ctx, userID, linkID); err != nil {
+			return nil, err
+		}
+
+		return []event.Event{{Type: event.TypeIdentityUnlinked, UserID: userID, Detail: map[string]any{"link_id": linkID}}}, nil
+	}); err != nil {
 		return NewOAuthErrorFrom(err)
 	}
-
-	a.emit(ctx, event.Event{Type: event.TypeIdentityUnlinked, UserID: userID, Detail: map[string]any{"link_id": linkID}})
 
 	return nil
 }

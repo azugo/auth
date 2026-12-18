@@ -983,7 +983,7 @@ func (a *Auth) advanceSession(ctx context.Context, sc *stepContext, returnTo str
 	_ = deleteSynced(ctx, a.pending, sess.ID)
 	_ = a.UnlockLogin(ctx, sess.UserID)
 
-	a.emit(ctx, event.Event{Type: event.TypeLoginSuccess, UserID: sess.UserID, ClientID: sess.ClientID, Detail: map[string]any{"step": "completed"}})
+	a.Emit(ctx, event.Event{Type: event.TypeLoginSuccess, UserID: sess.UserID, ClientID: sess.ClientID, Detail: map[string]any{"step": "completed"}})
 
 	return a.buildLoginResult(ctx, sess, sc.client, jkt, returnTo, cookie, baseURL, mountPath)
 }
@@ -1066,7 +1066,7 @@ func (a *Auth) ResolveStep(ctx context.Context, in StepRequest) (LoginResult, er
 			a.refundThrottle(ctx, keys)
 		} else {
 			a.failThrottle(ctx, keys)
-			a.emit(ctx, event.Event{Type: event.TypeStepFailure, UserID: sc.sess.UserID, ClientID: sc.client.ID, IP: in.IP, Detail: detail})
+			a.Emit(ctx, event.Event{Type: event.TypeStepFailure, UserID: sc.sess.UserID, ClientID: sc.client.ID, IP: in.IP, Detail: detail})
 		}
 
 		res := stepResult(sc, in.Token, in.ReturnTo)
@@ -1089,7 +1089,7 @@ func (a *Auth) ResolveStep(ctx context.Context, in StepRequest) (LoginResult, er
 	}
 
 	a.passThrottle(ctx, keys, identity)
-	a.emit(ctx, event.Event{Type: event.TypeStepCompleted, UserID: sc.sess.UserID, ClientID: sc.client.ID, IP: in.IP, Detail: detail})
+	a.Emit(ctx, event.Event{Type: event.TypeStepCompleted, UserID: sc.sess.UserID, ClientID: sc.client.ID, IP: in.IP, Detail: detail})
 
 	sc.sess = &work
 	sc.state.Resolved = append(sc.state.Resolved, in.Name)
@@ -1279,7 +1279,7 @@ func (a *Auth) applySwitch(ctx context.Context, sess *session.Session, recreate 
 		_ = deleteSynced(ctx, a.fedIDTokens, stored)
 	}
 
-	a.emit(ctx, event.Event{Type: event.TypeSessionSwitched, UserID: sess.UserID, ClientID: sess.ClientID, IP: ip, Detail: map[string]any{"recreated": recreate}})
+	a.Emit(ctx, event.Event{Type: event.TypeSessionSwitched, UserID: sess.UserID, ClientID: sess.ClientID, IP: ip, Detail: map[string]any{"recreated": recreate}})
 
 	return cookie, nil
 }

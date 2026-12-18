@@ -103,11 +103,15 @@ func (a *Auth) SetPrimaryContact(ctx context.Context, in ContactRequest) error {
 
 	in.Address = a.NormalizeAddress(in.Channel, in.Address)
 
-	if err := manager.SetPrimaryContact(ctx, info.ID, in.Channel, in.Address); err != nil {
+	if err := a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
+		if err := manager.SetPrimaryContact(ctx, info.ID, in.Channel, in.Address); err != nil {
+			return nil, err
+		}
+
+		return []event.Event{{Type: event.TypeContactPrimary, UserID: info.ID, ClientID: sess.ClientID, IP: in.IP, Detail: map[string]any{"channel": in.Channel, "address": in.Address}}}, nil
+	}); err != nil {
 		return NewOAuthErrorFrom(err)
 	}
-
-	a.emit(ctx, event.Event{Type: event.TypeContactPrimary, UserID: info.ID, ClientID: sess.ClientID, IP: in.IP, Detail: map[string]any{"channel": in.Channel, "address": in.Address}})
 
 	return nil
 }
@@ -144,15 +148,19 @@ func (a *Auth) RemoveContact(ctx context.Context, in ContactRequest) error {
 
 	in.Address = a.NormalizeAddress(in.Channel, in.Address)
 
-	if err := a.CancelContactVerification(ctx, info.ID, in.Channel, in.Address); err != nil {
+	if err := a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
+		if err := a.CancelContactVerification(ctx, info.ID, in.Channel, in.Address); err != nil {
+			return nil, err
+		}
+
+		if err := manager.RemoveContact(ctx, info.ID, in.Channel, in.Address); err != nil {
+			return nil, err
+		}
+
+		return []event.Event{{Type: event.TypeContactRemoved, UserID: info.ID, ClientID: sess.ClientID, IP: in.IP, Detail: map[string]any{"channel": in.Channel, "address": in.Address}}}, nil
+	}); err != nil {
 		return NewOAuthErrorFrom(err)
 	}
-
-	if err := manager.RemoveContact(ctx, info.ID, in.Channel, in.Address); err != nil {
-		return NewOAuthErrorFrom(err)
-	}
-
-	a.emit(ctx, event.Event{Type: event.TypeContactRemoved, UserID: info.ID, ClientID: sess.ClientID, IP: in.IP, Detail: map[string]any{"channel": in.Channel, "address": in.Address}})
 
 	return nil
 }

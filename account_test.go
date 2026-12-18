@@ -873,8 +873,8 @@ func TestPasswordResetClientRestrictsMethods(t *testing.T) {
 // silentMethod is a self-contained reset method that sends nothing.
 type silentMethod struct{}
 
-func (silentMethod) Begin(context.Context, *reset.Request, UserInfo) (string, map[string]any, error) {
-	return "", nil, nil
+func (silentMethod) Begin(context.Context, *reset.Request, UserInfo) (reset.Challenge, error) {
+	return reset.Challenge{}, nil
 }
 
 func (silentMethod) Verify(context.Context, *reset.Request, UserInfo, map[string]any) (reset.VerifyResult, error) {
@@ -905,8 +905,8 @@ type approvalMethod struct {
 	approved map[string]bool
 }
 
-func (m *approvalMethod) Begin(context.Context, *reset.Request, UserInfo) (string, map[string]any, error) {
-	return "challenge", map[string]any{"transaction": "42"}, nil
+func (m *approvalMethod) Begin(context.Context, *reset.Request, UserInfo) (reset.Challenge, error) {
+	return reset.Challenge{ID: "challenge", Data: map[string]any{"transaction": "42"}}, nil
 }
 
 func (m *approvalMethod) Verify(_ context.Context, req *reset.Request, _ UserInfo, _ map[string]any) (reset.VerifyResult, error) {
@@ -1254,4 +1254,39 @@ func TestPendingSessionReportsAForcedPasswordChange(t *testing.T) {
 		_, err = a.PendingSession(ctx, tok)
 		qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeInvalidToken), qt.Commentf("%q", tok))
 	}
+}
+
+// failingTxSink fails every write of events inside a transaction.
+type failingTxSink struct {
+	event.Sink
+
+	err error
+}
+
+func (s *failingTxSink) EmitTx(context.Context, []event.Event) error {
+	return s.err
+}
+
+func TestResetUnstoredSendsNothing(t *testing.T) {
+	cfg := validConfig()
+	cfg.Throttle = contract.ThrottleConfig{Enabled: true, MaxAttempts: 1, Window: time.Minute, LockoutTTL: time.Minute}
+
+	sink := &failingTxSink{Sink: event.Discard(), err: errors.New("outbox down")}
+	a, users := newAccountTestAuthWithConfig(t, cfg, mfaClient(client.MFAPolicyDisabled), Events(sink))
+
+	_, err := a.RequestPasswordReset(context.Background(), PasswordResetRequest{Credentials: ClientCredentials{ClientID: "spa"}, Identifier: "alice", Method: "email"})
+	qt.Assert(t, qt.ErrorIs(err, sink.err))
+
+	// The secret of a request that was never stored does not leave.
+	select {
+	case <-users.deliveries:
+		t.Fatal("a reset secret was delivered for an unstored request")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Nor does it spend the account's reset mail.
+	sink.err = nil
+
+	requestReset(t, a, "alice@example.com", "email")
+	users.awaitDelivery(t)
 }

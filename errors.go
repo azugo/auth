@@ -13,6 +13,7 @@ import (
 	"azugo.io/auth/dpop"
 	"azugo.io/auth/mfa"
 	"azugo.io/auth/provider"
+	"azugo.io/auth/reset"
 	"azugo.io/auth/session"
 	"azugo.io/auth/token"
 
@@ -230,6 +231,8 @@ func NewOAuthErrorFrom(err error) error {
 		return newOAuthErrorWrapped(http.StatusBadRequest, ErrCodeInvalidRequest, "invalid selection", err)
 	case errors.Is(err, apikey.ErrNotFound):
 		return newOAuthErrorWrapped(http.StatusNotFound, ErrCodeInvalidRequest, "api key not found", err)
+	case errors.Is(err, reset.ErrUnavailable):
+		return newOAuthErrorWrapped(http.StatusUnprocessableEntity, ErrCodeInvalidRequest, "password reset could not be delivered", err)
 	case errors.Is(err, mfa.ErrUnknownMethod):
 		return newOAuthErrorWrapped(http.StatusNotFound, ErrCodeInvalidRequest, "unknown mfa method", err)
 	case errors.Is(err, mfa.ErrNotEnrolled):

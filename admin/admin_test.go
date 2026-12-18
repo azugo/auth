@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 
@@ -53,6 +54,14 @@ func (s *stubUsers) VerifyPassword(context.Context, string, string) error {
 func (s *stubUsers) GetUser(_ context.Context, id string) (auth.UserInfo, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if id == "root" {
+		return auth.UserInfo{ID: id, Scope: "openid profile admin"}, nil
+	}
+
+	if id == "reader" {
+		return auth.UserInfo{ID: id, Scope: "openid profile admin:read"}, nil
+	}
 
 	if (id != "alice" && id != "bob") || s.disabled[id] {
 		return auth.UserInfo{}, auth.ErrUserNotFound
@@ -265,4 +274,51 @@ func TestEventsRecordActor(t *testing.T) {
 	qt.Check(t, qt.Equals(got[0].IP, "10.0.0.1"))
 	qt.Check(t, qt.Equals(got[0].Detail["actor"], any("root")))
 	qt.Check(t, qt.IsFalse(got[0].At.IsZero()))
+	// Outside a request there is no request context.
+	qt.Check(t, qt.Equals(got[0].RequestID, ""))
+}
+
+// txEvents also takes the events of a unit of work inside its transaction.
+type txEvents struct {
+	events
+
+	tx  []event.Event
+	err error
+}
+
+func (e *txEvents) EmitTx(_ context.Context, evs []event.Event) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	e.tx = append(e.tx, evs...)
+
+	return e.err
+}
+
+func TestEventsWrittenInTransaction(t *testing.T) {
+	ev := &txEvents{}
+	a := newTestAuth(t, directoryUsers{newStubUsers()}, session.NewMemoryStore(), client.NewMemoryRegistry(testClient(), confidentialClient()), auth.Events(ev))
+	op := operator(t, a)
+
+	login(t, op, "alice")
+
+	// The change and every event it implies reach the sink in the unit of work.
+	qt.Assert(t, qt.IsNil(op.DisableUser(context.Background(), "alice")))
+	qt.Assert(t, qt.HasLen(ev.tx, 2))
+	qt.Check(t, qt.Equals(ev.tx[0].Type, event.TypeUserDisabled))
+	qt.Check(t, qt.Equals(ev.tx[1].Type, event.TypeSessionRevoked))
+
+	for _, e := range ev.tx {
+		qt.Check(t, qt.Equals(e.Detail["actor"], any("root")))
+		qt.Check(t, qt.Equals(e.IP, "10.0.0.1"))
+	}
+
+	qt.Check(t, qt.HasLen(ev.ofType(event.TypeUserDisabled), 0))
+
+	// A failed write fails the change, which is reported as an admin failure.
+	ev.err = errors.New("outbox down")
+
+	err := op.EnableUser(context.Background(), "alice")
+	qt.Check(t, qt.ErrorIs(err, ev.err))
+	qt.Check(t, qt.HasLen(ev.ofType(event.TypeAdminFailure), 1))
 }

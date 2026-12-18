@@ -6,6 +6,7 @@ import (
 
 	"azugo.io/auth"
 	"azugo.io/auth/client"
+	"azugo.io/auth/event"
 	"azugo.io/auth/session"
 
 	"azugo.io/azugo"
@@ -172,4 +173,39 @@ func TestNewSkipsListingWhenStoreIsNotLister(t *testing.T) {
 	h := New(a)
 	qt.Check(t, qt.IsNil(h.Session.List))
 	qt.Check(t, qt.IsNil(h.Session.Revoke))
+}
+
+func TestEventsCarryRequestContext(t *testing.T) {
+	var got []event.Event
+
+	a := newTestAuthWithOpts(t, session.NewMemoryStore(), []auth.Option{auth.Events(event.SinkFunc(func(_ context.Context, e event.Event) {
+		got = append(got, e)
+	}))}, &client.Client{
+		ID: "spa", GrantTypes: []string{client.GrantTypePassword},
+		AllowedAuthMethods: []string{client.AuthMethodPassword}, ResponseMode: client.ResponseModeJSON,
+	})
+
+	app := newTestApp(t)
+	Bind(app, "/auth", a)
+
+	tc := app.TestClient()
+
+	resp, err := tc.PostForm("/auth/token", map[string]any{
+		"grant_type": "password", "client_id": "spa", "username": "alice", "password": "wrong",
+	}, tc.WithHeader("User-Agent", "browser/1.0"))
+	defer fasthttp.ReleaseResponse(resp)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.Equals(resp.StatusCode(), 400))
+
+	var failure *event.Event
+
+	for i := range got {
+		if got[i].Type == event.TypeLoginFailure {
+			failure = &got[i]
+		}
+	}
+
+	qt.Assert(t, qt.IsNotNil(failure))
+	qt.Check(t, qt.Equals(failure.UserAgent, "browser/1.0"))
+	qt.Check(t, qt.Not(qt.Equals(failure.RequestID, "")))
 }

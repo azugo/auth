@@ -83,44 +83,61 @@ type PasswordResetForcer interface {
 // ListUsers returns the users matching q, with their MFA and last authentication state only from
 // a UserStateDirectory; the state filters of q need one.
 func (op *Operator) ListUsers(ctx context.Context, q UserQuery, page *paginator.Paginator) ([]User, *paginator.Paginator, error) {
-	if op.adm.state != nil {
-		return op.adm.state.ListUsersWithState(ctx, q, page)
-	}
+	var (
+		users []User
+		pages *paginator.Paginator
+		err   error
+	)
 
-	if op.adm.directory == nil || q.MFAEnabled != nil || q.AuthenticatedBefore != nil {
+	switch {
+	case op.adm.state != nil:
+		users, pages, err = op.adm.state.ListUsersWithState(ctx, q, page)
+	case op.adm.directory == nil || q.MFAEnabled != nil || q.AuthenticatedBefore != nil:
 		return nil, nil, ErrNotSupported
+	default:
+		users, pages, err = op.adm.directory.ListUsers(ctx, q, page)
 	}
 
-	return op.adm.directory.ListUsers(ctx, q, page)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	op.read(ctx, "users", "", map[string]any{"search": q.Search})
+
+	return users, pages, nil
+}
+
+// lookupUser returns userID's account from the UserDirectory, else from GetUser, which does not
+// find a disabled account.
+func (op *Operator) lookupUser(ctx context.Context, userID string) (User, error) {
+	if op.adm.directory != nil {
+		return op.adm.directory.LookupUser(ctx, userID)
+	}
+
+	info, err := op.adm.auth.Users().GetUser(ctx, userID)
+	if err != nil {
+		return User{}, err
+	}
+
+	return User{
+		ID:                     info.ID,
+		Name:                   info.Name,
+		Contacts:               info.Contacts,
+		Scope:                  info.Scope,
+		Claims:                 info.Claims,
+		RequiresPasswordChange: info.RequiresPasswordChange,
+	}, nil
 }
 
 // User returns userID's account with its MFA and session state; without a UserDirectory a
 // disabled account is not found.
 func (op *Operator) User(ctx context.Context, userID string) (UserDetail, error) {
-	var detail UserDetail
-
-	if op.adm.directory != nil {
-		u, err := op.adm.directory.LookupUser(ctx, userID)
-		if err != nil {
-			return UserDetail{}, err
-		}
-
-		detail.User = u
-	} else {
-		info, err := op.adm.auth.Users().GetUser(ctx, userID)
-		if err != nil {
-			return UserDetail{}, err
-		}
-
-		detail.User = User{
-			ID:                     info.ID,
-			Name:                   info.Name,
-			Contacts:               info.Contacts,
-			Scope:                  info.Scope,
-			Claims:                 info.Claims,
-			RequiresPasswordChange: info.RequiresPasswordChange,
-		}
+	u, err := op.lookupUser(ctx, userID)
+	if err != nil {
+		return UserDetail{}, err
 	}
+
+	detail := UserDetail{User: u}
 
 	methods, err := op.adm.auth.EnrolledMFA(ctx, userID)
 	if err != nil {
@@ -132,6 +149,8 @@ func (op *Operator) User(ctx context.Context, userID string) (UserDetail, error)
 
 	lister, ok := op.adm.auth.Sessions().(session.Lister)
 	if !ok {
+		op.read(ctx, "user", userID, nil)
+
 		return detail, nil
 	}
 
@@ -158,6 +177,8 @@ func (op *Operator) User(ctx context.Context, userID string) (UserDetail, error)
 
 	detail.ActiveSessions = &active
 
+	op.read(ctx, "user", userID, nil)
+
 	return detail, nil
 }
 
@@ -165,30 +186,28 @@ func (op *Operator) User(ctx context.Context, userID string) (UserDetail, error)
 // them; a disabled account fails introspection and refresh either way.
 func (op *Operator) DisableUser(ctx context.Context, userID string) error {
 	if op.adm.locker == nil {
-		return ErrNotSupported
+		return op.failed(ctx, event.TypeUserDisabled, userID, nil, ErrNotSupported)
 	}
 
 	var revoked []*session.Session
 
-	if err := op.adm.auth.Transaction.Run(ctx, func(ctx context.Context) error {
+	if err := op.audited(ctx, func(ctx context.Context) ([]event.Event, error) {
 		if err := op.adm.locker.SetUserEnabled(ctx, userID, false); err != nil {
-			return err
+			return nil, err
 		}
 
 		var err error
 
-		revoked, err = op.adm.auth.RevokeUserSessions(ctx, userID, "")
-		if errors.Is(err, ErrNotSupported) {
-			return nil
+		if revoked, err = op.adm.auth.RevokeUserSessions(ctx, userID, ""); err != nil && !errors.Is(err, ErrNotSupported) {
+			return nil, err
 		}
 
-		return err
+		return append([]event.Event{{Type: event.TypeUserDisabled, UserID: userID}}, sessionRevokedEvents(revoked)...), nil
 	}); err != nil {
-		return err
+		return op.failed(ctx, event.TypeUserDisabled, userID, nil, err)
 	}
 
-	op.emit(ctx, event.Event{Type: event.TypeUserDisabled, UserID: userID})
-	op.sessionsRevoked(ctx, revoked)
+	op.adm.auth.DropFederatedHints(ctx, revoked)
 
 	return nil
 }
@@ -196,29 +215,37 @@ func (op *Operator) DisableUser(ctx context.Context, userID string) error {
 // EnableUser re-enables userID's disabled account and clears its password-login lockout.
 func (op *Operator) EnableUser(ctx context.Context, userID string) error {
 	if op.adm.locker == nil {
-		return ErrNotSupported
+		return op.failed(ctx, event.TypeUserEnabled, userID, nil, ErrNotSupported)
 	}
 
-	if err := op.adm.auth.UnlockLogin(ctx, userID); err != nil {
-		return err
-	}
+	if err := op.audited(ctx, func(ctx context.Context) ([]event.Event, error) {
+		if err := op.adm.auth.UnlockLogin(ctx, userID); err != nil {
+			return nil, err
+		}
 
-	if err := op.adm.locker.SetUserEnabled(ctx, userID, true); err != nil {
-		return err
-	}
+		if err := op.adm.locker.SetUserEnabled(ctx, userID, true); err != nil {
+			return nil, err
+		}
 
-	op.emit(ctx, event.Event{Type: event.TypeUserEnabled, UserID: userID})
+		return []event.Event{{Type: event.TypeUserEnabled, UserID: userID}}, nil
+	}); err != nil {
+		return op.failed(ctx, event.TypeUserEnabled, userID, nil, err)
+	}
 
 	return nil
 }
 
 // UnlockLogin clears the password-login attempt counter and lockout of userID's account.
 func (op *Operator) UnlockLogin(ctx context.Context, userID string) error {
-	if err := op.adm.auth.UnlockLogin(ctx, userID); err != nil {
-		return err
-	}
+	if err := op.audited(ctx, func(ctx context.Context) ([]event.Event, error) {
+		if err := op.adm.auth.UnlockLogin(ctx, userID); err != nil {
+			return nil, err
+		}
 
-	op.emit(ctx, event.Event{Type: event.TypeLoginUnlocked, UserID: userID})
+		return []event.Event{{Type: event.TypeLoginUnlocked, UserID: userID}}, nil
+	}); err != nil {
+		return op.failed(ctx, event.TypeLoginUnlocked, userID, nil, err)
+	}
 
 	return nil
 }
@@ -229,35 +256,73 @@ func (op *Operator) UnlockLogin(ctx context.Context, userID string) error {
 // sessions.
 func (op *Operator) RequirePasswordChange(ctx context.Context, userID string, revokeSessions bool) error {
 	if op.adm.forcer == nil {
-		return ErrNotSupported
+		return op.failed(ctx, event.TypePasswordChangeRequired, userID, map[string]any{"revoke_sessions": revokeSessions}, ErrNotSupported)
 	}
 
 	if _, ok := op.adm.auth.Sessions().(session.Lister); revokeSessions && !ok {
-		return ErrNotSupported
+		return op.failed(ctx, event.TypePasswordChangeRequired, userID, map[string]any{"revoke_sessions": revokeSessions}, ErrNotSupported)
 	}
 
 	var revoked []*session.Session
 
-	if err := op.adm.auth.Transaction.Run(ctx, func(ctx context.Context) error {
+	if err := op.audited(ctx, func(ctx context.Context) ([]event.Event, error) {
 		if err := op.adm.forcer.RequirePasswordChange(ctx, userID); err != nil {
-			return err
+			return nil, err
 		}
 
+		required := event.Event{Type: event.TypePasswordChangeRequired, UserID: userID}
+
 		if !revokeSessions {
-			return nil
+			return []event.Event{required}, nil
 		}
 
 		var err error
 
-		revoked, err = op.adm.auth.RevokeUserSessions(ctx, userID, "")
+		if revoked, err = op.adm.auth.RevokeUserSessions(ctx, userID, ""); err != nil {
+			return nil, err
+		}
 
-		return err
+		return append([]event.Event{required}, sessionRevokedEvents(revoked)...), nil
 	}); err != nil {
-		return err
+		return op.failed(ctx, event.TypePasswordChangeRequired, userID, map[string]any{"revoke_sessions": revokeSessions}, err)
 	}
 
-	op.emit(ctx, event.Event{Type: event.TypePasswordChangeRequired, UserID: userID})
-	op.sessionsRevoked(ctx, revoked)
+	op.adm.auth.DropFederatedHints(ctx, revoked)
 
 	return nil
+}
+
+// Security returns userID's credentials across the configured stores; without a UserDirectory a
+// disabled account is not found.
+func (op *Operator) Security(ctx context.Context, userID string) (auth.AccountSecurity, error) {
+	if _, err := op.lookupUser(ctx, userID); err != nil {
+		return auth.AccountSecurity{}, err
+	}
+
+	sec, err := op.adm.auth.AccountSecurity(ctx, userID)
+	if err != nil {
+		return auth.AccountSecurity{}, err
+	}
+
+	op.read(ctx, "security", userID, nil)
+
+	return sec, nil
+}
+
+// SendPasswordReset delivers a password reset link to userID for completion with clientID,
+// never exposing the reset to the operator, and returns the reset method used; an empty method
+// selects the first link method that reaches the account.
+func (op *Operator) SendPasswordReset(ctx context.Context, userID, clientID, method string) (string, error) {
+	used, err := op.adm.auth.DeliverPasswordReset(ctx, auth.PasswordResetDelivery{
+		UserID:   userID,
+		ClientID: clientID,
+		Method:   method,
+		IP:       op.actor.IP,
+		Detail:   map[string]any{"actor": op.actor.ID},
+	})
+	if err != nil {
+		return "", op.failed(ctx, event.TypePasswordResetRequested, userID, map[string]any{"client_id": clientID, "method": method}, err)
+	}
+
+	return used, nil
 }

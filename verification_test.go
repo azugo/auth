@@ -127,8 +127,8 @@ func TestContactGatedLoginKeepsItsLevel(t *testing.T) {
 // oddMethod is a verification method that answers neither approved, denied nor pending.
 type oddMethod struct{}
 
-func (oddMethod) Begin(context.Context, *reset.Request, UserInfo) (string, map[string]any, error) {
-	return "challenge", nil, nil
+func (oddMethod) Begin(context.Context, *reset.Request, UserInfo) (reset.Challenge, error) {
+	return reset.Challenge{ID: "challenge"}, nil
 }
 
 func (oddMethod) Verify(context.Context, *reset.Request, UserInfo, map[string]any) (reset.VerifyResult, error) {

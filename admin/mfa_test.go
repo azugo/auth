@@ -42,7 +42,7 @@ func TestListMFA(t *testing.T) {
 func TestRevokeMFAEnrollment(t *testing.T) {
 	op, ev := newMFATestOperator(t)
 
-	qt.Assert(t, qt.IsNil(op.RevokeMFAEnrollment(context.Background(), "alice", "e1")))
+	qt.Assert(t, qt.IsNil(op.RevokeMFAEnrollment(context.Background(), "alice", "totp", "e1")))
 
 	enrolled, err := op.ListMFA(context.Background(), "alice")
 	qt.Assert(t, qt.IsNil(err))
@@ -54,7 +54,11 @@ func TestRevokeMFAEnrollment(t *testing.T) {
 	qt.Check(t, qt.Equals(got[0].Detail["enrollment_id"], any("e1")))
 
 	// Another user's enrollment is not found.
-	err = op.RevokeMFAEnrollment(context.Background(), "alice", "e4")
+	err = op.RevokeMFAEnrollment(context.Background(), "alice", "totp", "e4")
+	qt.Check(t, qt.ErrorIs(err, mfa.ErrNotEnrolled))
+
+	// An enrollment of another method is not found.
+	err = op.RevokeMFAEnrollment(context.Background(), "alice", "totp", "e3")
 	qt.Check(t, qt.ErrorIs(err, mfa.ErrNotEnrolled))
 }
 
@@ -118,7 +122,7 @@ func TestRevokeMFAEnrollmentRevokesSessions(t *testing.T) {
 	other := createMFASession(t, op, "totp", "e2")
 	plain := createMFASession(t, op, "", "")
 
-	qt.Assert(t, qt.IsNil(op.RevokeMFAEnrollment(context.Background(), "alice", "e1")))
+	qt.Assert(t, qt.IsNil(op.RevokeMFAEnrollment(context.Background(), "alice", "totp", "e1")))
 
 	qt.Check(t, qt.IsFalse(sessionValid(t, op, used)))
 	qt.Check(t, qt.IsTrue(sessionValid(t, op, other)))
@@ -179,7 +183,7 @@ func TestRevokeMFAEnrollmentConcurrentlyRemoved(t *testing.T) {
 	op, ev := newRacedMFATestOperator(t, "e1")
 	used := createMFASession(t, op, "totp", "e1")
 
-	qt.Assert(t, qt.IsNil(op.RevokeMFAEnrollment(context.Background(), "alice", "e1")))
+	qt.Assert(t, qt.IsNil(op.RevokeMFAEnrollment(context.Background(), "alice", "totp", "e1")))
 
 	qt.Check(t, qt.IsFalse(sessionValid(t, op, used)))
 	qt.Check(t, qt.HasLen(ev.ofType(event.TypeMFARevoked), 0))

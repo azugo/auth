@@ -522,7 +522,7 @@ func (a *Auth) VerifyReauth(ctx context.Context, in ReauthVerifyRequest) error {
 
 	_ = deleteSynced(ctx, a.reauths, sess.ID)
 
-	a.emit(ctx, event.Event{Type: event.TypeSessionReauthenticated, UserID: sess.UserID, ClientID: sc.client.ID, IP: in.IP, Detail: detail})
+	a.Emit(ctx, event.Event{Type: event.TypeSessionReauthenticated, UserID: sess.UserID, ClientID: sc.client.ID, IP: in.IP, Detail: detail})
 
 	return nil
 }

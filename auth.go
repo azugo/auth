@@ -2,11 +2,13 @@
 package auth
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"azugo.io/auth/apikey"
@@ -50,6 +52,8 @@ type (
 	Registerer = contract.Registerer
 	// PasswordChanger is an optional UserProvider extension for changing a password.
 	PasswordChanger = contract.PasswordChanger
+	// PasswordHolder is an optional UserProvider extension reporting whether an account has a password.
+	PasswordHolder = contract.PasswordHolder
 	// PasswordResetter is an optional UserProvider extension for resetting a forgotten password.
 	PasswordResetter = contract.PasswordResetter
 	// ContactVerifier is an optional UserProvider extension for verifying contact addresses.
@@ -644,14 +648,91 @@ func (a *Auth) Events() event.Sink {
 	return a.events
 }
 
-// emit sends e to the configured event sink, stamping At.
-func (a *Auth) emit(ctx context.Context, e event.Event) {
+// Emit stamps e with the current time and, when ctx carries a request, fills its unset IP,
+// request ID, user agent and trace context, then sends it to the audit event sink. Events that
+// record a stored change go through RunAudited instead.
+func (a *Auth) Emit(ctx context.Context, e event.Event) {
 	if a.events == nil {
 		return
 	}
 
-	e.At = time.Now()
+	a.stamp(ctx, &e)
 	a.events.Emit(ctx, e)
+}
+
+// auditScopeKey carries the pending events of the enclosing RunAudited unit.
+type auditScopeKey struct{}
+
+// auditScope collects the events of a RunAudited unit for a sink without EmitTx.
+type auditScope struct {
+	events []event.Event
+}
+
+// RunAudited runs fn as one unit of work and emits the events it returns with it: to an
+// event.TxSink inside the transaction before commit, failing the unit on its error, otherwise
+// to the sink once the outermost RunAudited unit commits.
+func (a *Auth) RunAudited(ctx context.Context, fn func(ctx context.Context) ([]event.Event, error)) error {
+	txSink, _ := a.events.(event.TxSink)
+	outer, nested := ctx.Value(auditScopeKey{}).(*auditScope)
+	scope := &auditScope{}
+
+	if err := a.Transaction.Run(ctx, func(ctx context.Context) error {
+		// A retried unit starts over.
+		scope.events = nil
+
+		events, err := fn(context.WithValue(ctx, auditScopeKey{}, scope))
+		if err != nil {
+			return err
+		}
+
+		for i := range events {
+			a.stamp(ctx, &events[i])
+		}
+
+		if txSink != nil {
+			if len(events) == 0 {
+				return nil
+			}
+
+			return txSink.EmitTx(ctx, events)
+		}
+
+		scope.events = append(scope.events, events...)
+
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	switch {
+	case txSink != nil || a.events == nil:
+	case nested:
+		outer.events = append(outer.events, scope.events...)
+	default:
+		for _, e := range scope.events {
+			a.events.Emit(ctx, e)
+		}
+	}
+
+	return nil
+}
+
+// stamp sets e's time and fills its unset request fields from the request in ctx.
+func (a *Auth) stamp(ctx context.Context, e *event.Event) {
+	// Request strings view the reused request buffer, which a buffering sink would outlive.
+	*e = e.Clone()
+	e.At = time.Now()
+
+	if actx := azugo.RequestContext(ctx); actx != nil {
+		if ip := actx.IP(); e.IP == "" && ip != nil {
+			e.IP = ip.String()
+		}
+
+		e.RequestID = cmp.Or(e.RequestID, actx.ID())
+		e.UserAgent = cmp.Or(e.UserAgent, strings.Clone(actx.UserAgent()))
+		e.TraceID = cmp.Or(e.TraceID, actx.TraceID())
+		e.SpanID = cmp.Or(e.SpanID, actx.SpanID())
+	}
 }
 
 // Config returns the auth Configuration.
