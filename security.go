@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"azugo.io/auth/provider"
@@ -63,4 +64,34 @@ func (a *Auth) AccountSecurity(ctx context.Context, userID string) (AccountSecur
 	}
 
 	return out, nil
+}
+
+// OwnAccountSecurity returns the AccountSecurity of the caller behind tok. A session that has
+// not passed MFA learns only which methods are enrolled: each MFA entry then carries only its
+// Method, one per method.
+func (a *Auth) OwnAccountSecurity(ctx context.Context, tok string) (AccountSecurity, error) {
+	info, sess, err := a.IntrospectFirstParty(ctx, tok)
+	if err != nil {
+		return AccountSecurity{}, err
+	}
+
+	sec, err := a.AccountSecurity(ctx, info.ID)
+	if err != nil {
+		return AccountSecurity{}, err
+	}
+
+	// A password-only caller learns nothing about the devices it has to get past.
+	if sec.MFA != nil && !a.mfaVerified(sess) {
+		methods := make([]MFAEnrollment, 0, len(sec.MFA))
+
+		for _, e := range sec.MFA {
+			if !slices.ContainsFunc(methods, func(m MFAEnrollment) bool { return m.Method == e.Method }) {
+				methods = append(methods, MFAEnrollment{Method: e.Method})
+			}
+		}
+
+		sec.MFA = methods
+	}
+
+	return sec, nil
 }

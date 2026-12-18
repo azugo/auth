@@ -3,6 +3,7 @@ package routes
 import (
 	"bytes"
 	"strings"
+	"time"
 
 	"azugo.io/auth"
 	"azugo.io/auth/reset"
@@ -383,6 +384,52 @@ func (h *Handler) resetPassword(ctx *azugo.Context) {
 	}
 
 	h.writeLoginResult(ctx, res)
+}
+
+// securityResponse is the GET /account/security body; a section is left out when its backing
+// capability is not configured.
+type securityResponse struct {
+	Password   *bool              `json:"password,omitempty"`
+	MFA        []securityMFA      `json:"mfa,omitzero"`
+	Identities []identityResponse `json:"identities,omitzero"`
+}
+
+// securityMFA is an MFA enrollment; only Method is set for a session that has not passed MFA.
+type securityMFA struct {
+	ID         string     `json:"id,omitempty"`
+	Method     string     `json:"method"`
+	Label      string     `json:"label,omitempty"`
+	CreatedAt  time.Time  `json:"created_at,omitzero"`
+	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+}
+
+// security implements GET /account/security: the caller's credentials across the configured
+// stores.
+func (h *Handler) security(ctx *azugo.Context) {
+	sec, err := h.auth.OwnAccountSecurity(ctx, h.auth.ReadSessionToken(ctx))
+	if err != nil {
+		ctx.Error(err)
+
+		return
+	}
+
+	out := securityResponse{Password: sec.Password}
+
+	if sec.MFA != nil {
+		out.MFA = make([]securityMFA, len(sec.MFA))
+		for i, e := range sec.MFA {
+			out.MFA[i] = securityMFA(e)
+		}
+	}
+
+	if sec.Identities != nil {
+		out.Identities = make([]identityResponse, len(sec.Identities))
+		for i, l := range sec.Identities {
+			out.Identities[i] = newIdentityResponse(l)
+		}
+	}
+
+	ctx.JSON(out)
 }
 
 // profile implements GET /account/profile.

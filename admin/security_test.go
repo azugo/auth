@@ -156,10 +156,8 @@ func TestBindSecurity(t *testing.T) {
 	qt.Check(t, qt.Not(qt.StringContains(string(resp.Body()), "s1")))
 
 	var out struct {
-		Password *struct {
-			Set bool `json:"set"`
-		} `json:"password"`
-		MFA []struct {
+		Password *bool `json:"password"`
+		MFA      []struct {
 			ID     string `json:"id"`
 			Method string `json:"method"`
 			Label  string `json:"label"`
@@ -173,7 +171,7 @@ func TestBindSecurity(t *testing.T) {
 
 	qt.Assert(t, qt.IsNil(json.Unmarshal(resp.Body(), &out)))
 	qt.Assert(t, qt.IsNotNil(out.Password))
-	qt.Check(t, qt.IsTrue(out.Password.Set))
+	qt.Check(t, qt.IsTrue(*out.Password))
 	qt.Assert(t, qt.HasLen(out.MFA, 1))
 	qt.Check(t, qt.Equals(out.MFA[0].Label, "phone"))
 	qt.Assert(t, qt.HasLen(out.Identities, 1))
@@ -184,7 +182,7 @@ func TestBindSecurity(t *testing.T) {
 	defer fasthttp.ReleaseResponse(resp2)
 	qt.Assert(t, qt.IsNil(err))
 	qt.Assert(t, qt.Equals(resp2.StatusCode(), 200))
-	qt.Check(t, qt.Equals(string(resp2.Body()), `{"password":{"set":false},"mfa":[],"identities":[]}`))
+	qt.Check(t, qt.Equals(string(resp2.Body()), `{"password":false,"mfa":[],"identities":[]}`))
 
 	resp3, err := tc.Get("/admin/users/nobody/security", bearer(tc, tok))
 	defer fasthttp.ReleaseResponse(resp3)

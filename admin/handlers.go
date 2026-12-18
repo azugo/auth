@@ -200,19 +200,11 @@ func (adm *Admin) getSecurity(ctx *azugo.Context) {
 		LastUsedAt *time.Time `json:"last_used_at,omitempty"`
 	}
 
-	type password struct {
-		Set bool `json:"set"`
-	}
-
-	var out struct {
-		Password   *password       `json:"password,omitempty"`
+	out := struct {
+		Password   *bool           `json:"password,omitempty"`
 		MFA        []mfaEnrollment `json:"mfa,omitzero"`
 		Identities []identity      `json:"identities,omitzero"`
-	}
-
-	if sec.Password != nil {
-		out.Password = &password{Set: *sec.Password}
-	}
+	}{Password: sec.Password}
 
 	if sec.MFA != nil {
 		out.MFA = make([]mfaEnrollment, len(sec.MFA))

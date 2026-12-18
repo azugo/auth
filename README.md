@@ -59,6 +59,10 @@ v4.local tokens.
 * Contact management for a signed-in user: `GET /account/contacts`, `POST /account/contacts`
   (a new address joins the account only after its proof), and with an `auth.ContactManager` user
   provider `POST /account/contacts/primary` and `POST /account/contacts/remove`.
+* `GET /account/security`: the signed-in user's credentials in one call - whether a password is
+  set (`auth.PasswordHolder` user provider), MFA enrollments and linked identities, each section
+  present only when configured. Until the session has passed MFA, enrollments show only their
+  method (`a.OwnAccountSecurity(ctx, tok)` is the same in code).
 * Step-up for sensitive actions, decided by the app (`auth.StepUp(policy)`): per action a maximum
   login age, minimum ACR and/or required methods (e.g. only a second factor, only the password,
   or nothing). The library asks about each of its own sensitive actions (contacts, password

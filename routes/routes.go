@@ -64,6 +64,7 @@ type AccountRoutes struct {
 	BeginPasswordReset   azugo.RequestHandler // POST /account/password/reset/begin (PasswordResetter)
 	PasswordResetStatus  azugo.RequestHandler // GET /account/password/reset/status (PasswordResetter)
 	ResetPassword        azugo.RequestHandler // POST /account/password/reset/confirm (PasswordResetter)
+	Security             azugo.RequestHandler // GET /account/security (PasswordHolder, MFA or identity store)
 	Profile              azugo.RequestHandler // GET /account/profile (ProfileManager)
 	UpdateProfile        azugo.RequestHandler // PUT /account/profile (ProfileManager)
 	VerifyContact        azugo.RequestHandler // POST /account/contact/verify (ContactVerification)
@@ -255,6 +256,13 @@ func (o EndSessionEndpoint) apply(b *bindOptions) {
 	b.endSessionEndpoint = string(o)
 }
 
+// hasAccountSecurity reports whether any AccountSecurity section is configured.
+func hasAccountSecurity(a *auth.Auth) bool {
+	_, holder := a.Users().(auth.PasswordHolder)
+
+	return holder || a.MFA() != nil || a.Identities() != nil
+}
+
 // supportedGroups calculates supported groups to mount based on implemented stores.
 func supportedGroups(a *auth.Auth) []Group {
 	groups := []Group{SessionGroup}
@@ -262,6 +270,10 @@ func supportedGroups(a *auth.Auth) []Group {
 	switch a.Users().(type) {
 	case auth.Registerer, auth.PasswordChanger, auth.PasswordResetter, auth.ProfileManager, auth.ContactVerifier, auth.ContactManager:
 		groups = append(groups, AccountGroup)
+	default:
+		if hasAccountSecurity(a) {
+			groups = append(groups, AccountGroup)
+		}
 	}
 
 	if a.Identities() != nil {
@@ -370,6 +382,10 @@ func New(a *auth.Auth, opts ...Option) *Handler {
 		h.Account.BeginPasswordReset = h.beginPasswordReset
 		h.Account.PasswordResetStatus = h.passwordResetStatus
 		h.Account.ResetPassword = h.resetPassword
+	}
+
+	if hasAccountSecurity(a) {
+		h.Account.Security = h.security
 	}
 
 	if _, ok := a.Users().(auth.ProfileManager); ok {
@@ -489,6 +505,10 @@ func Bind(r azugo.Router, prefix string, a *auth.Auth, opts ...Option) *Handler 
 				g.Post("/account/password/reset/begin", h.Account.BeginPasswordReset)
 				g.Get("/account/password/reset/status", h.Account.PasswordResetStatus)
 				g.Post("/account/password/reset/confirm", h.Account.ResetPassword)
+			}
+
+			if h.Account.Security != nil {
+				g.Get("/account/security", h.Account.Security)
 			}
 
 			if h.Account.Profile != nil {
