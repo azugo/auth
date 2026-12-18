@@ -735,3 +735,53 @@ func TestIntrospectionIgnoresFactorEnrolledInTheSession(t *testing.T) {
 	qt.Check(t, qt.Equals(info.ACR, sess.AuthACR))
 	qt.Check(t, qt.Not(qt.SliceContains(info.AMR, "otp")))
 }
+
+func TestRequireStepUpAcceptsJWTAccessToken(t *testing.T) {
+	cl := portalClient()
+	cl.AccessTokenType = client.AccessTokenTypeJWT
+
+	a, store, res := newActivityTestAuth(t, cl)
+	ctx := context.Background()
+
+	// The session behind the token answers like the one behind an opaque token.
+	info, err := a.RequireStepUp(ctx, res.AccessToken, "custom.action")
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.Equals(info.ID, "u1"))
+	qt.Check(t, qt.Equals(info.ClientID, cl.ID))
+	qt.Check(t, qt.IsTrue(len(info.AMR) > 0))
+
+	// A revoked session refuses its tokens.
+	_, claims, err := a.ValidateJWTAccessToken(ctx, res.AccessToken)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.IsNil(store.Revoke(ctx, claims.SessionID)))
+
+	_, err = a.RequireStepUp(ctx, res.AccessToken, "custom.action")
+	qt.Check(t, qt.IsNotNil(err))
+}
+
+func TestRequireCredentialStepUp(t *testing.T) {
+	priv, pub := genTestRSAKeyPair(t)
+	cfg := validConfig()
+	cfg.Keys = keySetConfig(priv, pub)
+
+	web := portalClient()
+	web.AccessTokenType = client.AccessTokenTypeJWT
+
+	a := newGrantsTestAuth(t, cfg, []Option{StepUp(requireFor("custom.action", StepUpRequirement{MFA: true}))}, serviceClient(t, "s3cret"), web)
+	ctx := context.Background()
+
+	// A client_credentials token has no sign-in to step up.
+	svc, err := a.ClientCredentialsGrant(ctx, ClientCredentialsGrantRequest{
+		Credentials: ClientCredentials{ClientID: "svc", Secret: "s3cret"},
+		BaseURL:     "https://issuer.example",
+	})
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.IsNil(a.RequireCredentialStepUp(ctx, svc.AccessToken, "custom.action")))
+
+	// A user's token is held to the policy.
+	res, err := a.Login(ctx, LoginRequest{Credentials: ClientCredentials{ClientID: web.ID}, Username: "alice", Password: "secret123"})
+	qt.Assert(t, qt.IsNil(err))
+
+	qt.Check(t, qt.ErrorAs(a.RequireCredentialStepUp(ctx, res.AccessToken, "custom.action"), new(*OAuthError)))
+	qt.Check(t, qt.IsNil(a.RequireCredentialStepUp(ctx, res.AccessToken, "other.action")))
+}

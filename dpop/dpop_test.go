@@ -39,7 +39,7 @@ func newReplay(t *testing.T) jti.DenyList {
 func TestValidateProofReturnsThumbprint(t *testing.T) {
 	key := dpoptest.NewKey(t)
 
-	jkt, err := ValidateProof(context.Background(), key.Proof(t, "POST", tokenURL, nil), "POST", tokenURL, newReplay(t))
+	jkt, err := ValidateProof(context.Background(), key.Proof(t, "POST", tokenURL, nil), "POST", tokenURL, newReplay(t), ClockSkew(time.Minute))
 	qt.Assert(t, qt.IsNil(err))
 	qt.Check(t, qt.Equals(jkt, key.JKT))
 }
@@ -49,10 +49,10 @@ func TestValidateProofRejectsReplay(t *testing.T) {
 	replay := newReplay(t)
 	proof := key.Proof(t, "POST", tokenURL, nil)
 
-	_, err := ValidateProof(context.Background(), proof, "POST", tokenURL, replay)
+	_, err := ValidateProof(context.Background(), proof, "POST", tokenURL, replay, ClockSkew(time.Minute))
 	qt.Assert(t, qt.IsNil(err))
 
-	_, err = ValidateProof(context.Background(), proof, "POST", tokenURL, replay)
+	_, err = ValidateProof(context.Background(), proof, "POST", tokenURL, replay, ClockSkew(time.Minute))
 	qt.Check(t, qt.ErrorIs(err, ErrInvalidProof))
 }
 
@@ -77,7 +77,7 @@ func TestValidateProofMatchesRequest(t *testing.T) {
 		{"relative", "POST", "/auth/token", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := ValidateProof(context.Background(), key.Proof(t, tc.method, tc.htu, nil), "POST", tokenURL, newReplay(t))
+			_, err := ValidateProof(context.Background(), key.Proof(t, tc.method, tc.htu, nil), "POST", tokenURL, newReplay(t), ClockSkew(time.Minute))
 			if tc.ok {
 				qt.Check(t, qt.IsNil(err))
 			} else {
@@ -107,13 +107,13 @@ func TestValidateProofChecksClaims(t *testing.T) {
 func TestValidateProofATH(t *testing.T) {
 	key := dpoptest.NewKey(t)
 
-	_, err := ValidateProof(context.Background(), key.AccessProof(t, "GET", tokenURL, "tok"), "GET", tokenURL, newReplay(t), ATH("tok"))
+	_, err := ValidateProof(context.Background(), key.AccessProof(t, "GET", tokenURL, "tok"), "GET", tokenURL, newReplay(t), ATH("tok"), ClockSkew(time.Minute))
 	qt.Check(t, qt.IsNil(err))
 
-	_, err = ValidateProof(context.Background(), key.AccessProof(t, "GET", tokenURL, "other"), "GET", tokenURL, newReplay(t), ATH("tok"))
+	_, err = ValidateProof(context.Background(), key.AccessProof(t, "GET", tokenURL, "other"), "GET", tokenURL, newReplay(t), ATH("tok"), ClockSkew(time.Minute))
 	qt.Check(t, qt.ErrorIs(err, ErrInvalidProof))
 
-	_, err = ValidateProof(context.Background(), key.Proof(t, "GET", tokenURL, nil), "GET", tokenURL, newReplay(t), ATH("tok"))
+	_, err = ValidateProof(context.Background(), key.Proof(t, "GET", tokenURL, nil), "GET", tokenURL, newReplay(t), ATH("tok"), ClockSkew(time.Minute))
 	qt.Check(t, qt.ErrorIs(err, ErrInvalidProof))
 }
 
@@ -184,7 +184,7 @@ func TestValidateProofRejectsBadHeaders(t *testing.T) {
 		s, err := tok.SignedString([]byte("secret"))
 		qt.Assert(t, qt.IsNil(err))
 
-		_, err = ValidateProof(context.Background(), s, "POST", tokenURL, newReplay(t))
+		_, err = ValidateProof(context.Background(), s, "POST", tokenURL, newReplay(t), ClockSkew(time.Minute))
 		qt.Check(t, qt.ErrorIs(err, ErrInvalidProof))
 	})
 
@@ -195,7 +195,7 @@ func TestValidateProofRejectsBadHeaders(t *testing.T) {
 		s, err := tok.SignedString([]byte("secret"))
 		qt.Assert(t, qt.IsNil(err))
 
-		_, err = ValidateProof(context.Background(), s, "POST", tokenURL, newReplay(t))
+		_, err = ValidateProof(context.Background(), s, "POST", tokenURL, newReplay(t), ClockSkew(time.Minute))
 		qt.Check(t, qt.ErrorIs(err, ErrInvalidProof))
 	})
 
@@ -218,7 +218,7 @@ func TestValidateProofRejectsBadHeaders(t *testing.T) {
 		s, err := tok.SignedString(priv)
 		qt.Assert(t, qt.IsNil(err))
 
-		_, err = ValidateProof(context.Background(), s, "POST", tokenURL, newReplay(t))
+		_, err = ValidateProof(context.Background(), s, "POST", tokenURL, newReplay(t), ClockSkew(time.Minute))
 		qt.Check(t, qt.ErrorIs(err, ErrInvalidProof))
 	})
 }
@@ -257,7 +257,7 @@ func TestValidateProofRSAAndEd25519(t *testing.T) {
 			_, want, err := parseJWK(tc.jwk)
 			qt.Assert(t, qt.IsNil(err))
 
-			jkt, err := ValidateProof(context.Background(), s, "POST", tokenURL, newReplay(t))
+			jkt, err := ValidateProof(context.Background(), s, "POST", tokenURL, newReplay(t), ClockSkew(time.Minute))
 			qt.Assert(t, qt.IsNil(err))
 			qt.Check(t, qt.Equals(jkt, want))
 		})

@@ -138,7 +138,28 @@ issuer identifier (`aud`).
   `POST /users/{id}/password-reset` sends the user a reset link (`a.DeliverPasswordReset`; link
   methods only, the reset is never shown to the admin) and `GET /users/{id}/security` answers
   `a.AccountSecurity(ctx, userID)`: password state (with an `auth.PasswordHolder` user provider),
-  MFA enrollments and linked identities.
+  MFA enrollments and linked identities. With an `auth.StepUp` policy, `admin.Authorize` also asks
+  it about `"admin." + action` (e.g. `admin.users.disable`) and answers 401
+  `insufficient_user_authentication` until the session meets the requirement; the client steps
+  up through `POST /session/reauth` with that action. A client_credentials token has no sign-in
+  to step up, so only the `Authorizer` decides for it. There is no default requirement for admin
+  actions.
+
+### Admin UI in a single-page app
+
+* **Served from the auth server's origin** (recommended): bind with the session cookie,
+  `admin.Bind(r, prefix, adm, authz, admin.SessionCookie())`. The SPA holds no token; the
+  `HttpOnly` cookie from the normal login is the credential, and a change sent with it by a page of
+  another origin is refused (`middleware.CrossOriginCookie`, over azugo's
+  `CrossOriginProtection`). The cookie's path must cover the admin prefix: mount the admin API under
+  the auth prefix (e.g. `/auth/admin`) or set `CookiePath`.
+* **On another origin**: register the SPA as a public client (authorization code + PKCE, ideally
+  DPoP-bound tokens) allowed the admin scope, and call the admin API with its access token; no
+  `SessionCookie()`. Keep the client on opaque access tokens (the default) if it has to step up:
+  `POST /session/reauth` takes the session cookie or an opaque token, so a JWT client meets an
+  admin step-up requirement only with a fresh login.
+* A step-up policy for the dangerous actions fits either, e.g. a fresh second factor for
+  `admin.users.disable`, `admin.mfa.revoke` and `admin.users.password_reset`.
 
 A handler of your own that calls the services verifies the DPoP binding once per request the same
 way: `middleware.Auth` or `middleware.DPoP` in front and `a.ReadSessionToken(ctx)` inside, or no

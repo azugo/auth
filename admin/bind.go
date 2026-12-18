@@ -69,8 +69,14 @@ func (s Scopes) Authorize(ctx *azugo.Context, action Action) bool {
 	return ok && scope.Authorize(ctx, action)
 }
 
-// Authorize halts the chain with 403 and an admin.denied event unless authz admits action; mount
-// it after middleware.Auth and middleware.RequireAuth.
+// StepUpPrefix prefixes an Action in the name the StepUpPolicy is asked about, e.g.
+// "admin.users.disable".
+const StepUpPrefix = "admin."
+
+// Authorize halts the chain with 403 and an admin.denied event unless authz admits action, then,
+// when a StepUpPolicy is configured, with the step-up error unless the request's session meets
+// what the policy requires for StepUpPrefix+action (a client_credentials token has none to meet);
+// mount it after middleware.Auth and middleware.RequireAuth.
 func Authorize(a *auth.Auth, authz Authorizer, action Action) azugo.RequestHandlerFunc {
 	if a == nil || authz == nil {
 		panic("admin.Authorize: auth and authorizer are required")
@@ -91,14 +97,44 @@ func Authorize(a *auth.Auth, authz Authorizer, action Action) azugo.RequestHandl
 				return
 			}
 
+			if a.StepUpPolicy() != nil {
+				if err := a.RequireCredentialStepUp(ctx, a.ReadSessionToken(ctx), StepUpPrefix+string(action)); err != nil {
+					ctx.Error(err)
+
+					return
+				}
+			}
+
 			next(ctx)
 		}
 	}
 }
 
+// BindOption configures Bind.
+type BindOption interface {
+	apply(o *bindOptions)
+}
+
+type bindOptions struct {
+	cookie bool
+}
+
+// SessionCookie also accepts the session cookie as the credential, for an admin UI served from
+// the auth server's origin; a cross-origin change it authenticates is refused. The cookie's path
+// must cover the admin prefix.
+func SessionCookie() BindOption {
+	return sessionCookieOption{}
+}
+
+type sessionCookieOption struct{}
+
+func (sessionCookieOption) apply(o *bindOptions) {
+	o.cookie = true
+}
+
 // Bind mounts the admin endpoints under prefix on r behind the Auth and RequireAuth guards and authz
 // for each endpoint's Action; an endpoint is mounted only when its backing capability is configured.
-func Bind(r azugo.Router, prefix string, adm *Admin, authz Authorizer) {
+func Bind(r azugo.Router, prefix string, adm *Admin, authz Authorizer, opts ...BindOption) {
 	if adm == nil {
 		panic("admin.Bind: admin is required")
 	}
@@ -110,8 +146,20 @@ func Bind(r azugo.Router, prefix string, adm *Admin, authz Authorizer) {
 	a := adm.auth
 	g := r.Group(prefix)
 
+	var o bindOptions
+	for _, opt := range opts {
+		opt.apply(&o)
+	}
+
 	g.Use(middleware.SecurityHeaders)
-	g.Use(middleware.Auth(a))
+
+	if o.cookie {
+		g.Use(middleware.Auth(a, middleware.Cookie()))
+		g.Use(middleware.CrossOriginCookie())
+	} else {
+		g.Use(middleware.Auth(a))
+	}
+
 	g.Use(middleware.RequireAuth())
 
 	if adm.directory != nil || adm.state != nil {

@@ -5,12 +5,14 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"azugo.io/auth/client"
 	"azugo.io/auth/event"
 	"azugo.io/auth/mfa"
 	"azugo.io/auth/session"
+	"azugo.io/auth/token"
 
 	"azugo.io/core/cache"
 	"azugo.io/core/http"
@@ -175,7 +177,18 @@ func (a *Auth) stepUpNeeded(ctx context.Context, sess *session.Session, action s
 // RequireStepUp resolves the active first-party session behind token and checks it against the
 // step-up policy for action.
 func (a *Auth) RequireStepUp(ctx context.Context, tok, action string) (UserInfo, error) {
-	info, sess, err := a.IntrospectFirstParty(ctx, tok)
+	var (
+		info UserInfo
+		sess *session.Session
+		err  error
+	)
+
+	if tok == "" || strings.HasPrefix(tok, pasetoPrefix) {
+		info, sess, err = a.IntrospectFirstParty(ctx, tok)
+	} else {
+		info, sess, err = a.jwtSession(ctx, tok)
+	}
+
 	if err != nil {
 		return UserInfo{}, err
 	}
@@ -185,6 +198,71 @@ func (a *Auth) RequireStepUp(ctx context.Context, tok, action string) (UserInfo,
 	}
 
 	return info, nil
+}
+
+// jwtSession resolves the active session a JWT access token was issued from to its own client.
+func (a *Auth) jwtSession(ctx context.Context, tok string) (UserInfo, *session.Session, error) {
+	claims, err := a.verifyJWTAccessToken(ctx, tok)
+	if err != nil {
+		return UserInfo{}, nil, err
+	}
+
+	if claims.SessionID == "" {
+		return UserInfo{}, nil, NewOAuthErrorFrom(token.ErrInvalidToken)
+	}
+
+	sess, err := a.activeSession(ctx, claims.SessionID)
+	if err != nil {
+		return UserInfo{}, nil, err
+	}
+
+	if sess.ClientID != claims.ClientID {
+		return UserInfo{}, nil, NewOAuthErrorFrom(ErrFirstPartyRequired)
+	}
+
+	info, err := a.users.GetUser(ctx, sess.UserID)
+	if err != nil {
+		return UserInfo{}, nil, NewOAuthErrorFrom(err)
+	}
+
+	info.Scope = claims.Scope
+	info.ACR = sess.AuthenticatedACR()
+	info.AMR = sess.AuthenticatedMethods()
+	info.ClientID = claims.ClientID
+	info.Context = sess.Context
+
+	return info, sess, nil
+}
+
+// RequireCredentialStepUp checks the session behind any credential - a session cookie, or an
+// opaque or JWT access token of any client - against the step-up policy for action; a
+// client_credentials token has no user sign-in to step up and passes.
+func (a *Auth) RequireCredentialStepUp(ctx context.Context, tok, action string) error {
+	var sess *session.Session
+
+	if tok == "" || strings.HasPrefix(tok, pasetoPrefix) {
+		_, s, _, err := a.introspect(ctx, tok)
+		if err != nil {
+			return err
+		}
+
+		sess = s
+	} else {
+		claims, err := a.verifyJWTAccessToken(ctx, tok)
+		if err != nil {
+			return err
+		}
+
+		if claims.SessionID == "" {
+			return nil
+		}
+
+		if sess, err = a.activeSession(ctx, claims.SessionID); err != nil {
+			return err
+		}
+	}
+
+	return a.checkStepUp(ctx, sess, action)
 }
 
 // checkStepUp refuses action unless sess meets what the policy requires for it.
