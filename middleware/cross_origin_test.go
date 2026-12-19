@@ -24,9 +24,10 @@ func TestCrossOriginCookie(t *testing.T) {
 	}{
 		"cross-site cookie change": {opts: []azugo.TestClientOption{crossSite}, want: 403},
 		"same-origin change":       {opts: []azugo.TestClientOption{tc.WithHeader("Sec-Fetch-Site", "same-origin")}, want: 200},
-		"non-browser change":       {want: 200},
+		"unproven origin change":   {want: 403},
 		"cross-site bearer change": {opts: []azugo.TestClientOption{crossSite, tc.WithHeader("Authorization", "Bearer tok")}, want: 200},
-		"cross-site read":          {get: true, opts: []azugo.TestClientOption{crossSite}, want: 200},
+		"cross-site read":          {get: true, opts: []azugo.TestClientOption{crossSite}, want: 403},
+		"same-origin read":         {get: true, opts: []azugo.TestClientOption{tc.WithHeader("Sec-Fetch-Site", "same-origin")}, want: 200},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var (

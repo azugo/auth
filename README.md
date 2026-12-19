@@ -150,8 +150,8 @@ issuer identifier (`aud`).
 * **Served from the auth server's origin** (recommended): bind with the session cookie,
   `admin.Bind(r, prefix, adm, authz, admin.SessionCookie())`. The SPA holds no token; the
   `HttpOnly` cookie from the normal login is the credential, and a change sent with it by a page of
-  another origin is refused (`middleware.CrossOriginCookie`, over azugo's
-  `CrossOriginProtection`). The cookie's path must cover the admin prefix: mount the admin API under
+  another origin, or one whose origin the browser does not prove, is refused
+  (`middleware.CrossOriginCookie`, the same check the auth routes use). The cookie's path must cover the admin prefix: mount the admin API under
   the auth prefix (e.g. `/auth/admin`) or set `CookiePath`.
 * **On another origin**: register the SPA as a public client (authorization code + PKCE, ideally
   DPoP-bound tokens) allowed the admin scope, and call the admin API with its access token; no

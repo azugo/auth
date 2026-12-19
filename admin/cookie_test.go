@@ -48,10 +48,16 @@ func TestBindSessionCookie(t *testing.T) {
 	a := newTestAuth(t, directoryUsers{newStubUsers()}, session.NewMemoryStore(), client.NewMemoryRegistry(testClient(), cookieClient()))
 	tc, cookie := bindCookieAdmin(t, a, SessionCookie())
 
-	resp, err := tc.Get("/admin/users", cookie)
+	resp, err := tc.Get("/admin/users", cookie, tc.WithHeader("Sec-Fetch-Site", "same-origin"))
 	defer fasthttp.ReleaseResponse(resp)
 	qt.Assert(t, qt.IsNil(err))
 	qt.Check(t, qt.Equals(resp.StatusCode(), 200))
+
+	// A read the browser does not prove same-origin is refused too.
+	resp1, err := tc.Get("/admin/users", cookie)
+	defer fasthttp.ReleaseResponse(resp1)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.Equals(resp1.StatusCode(), 403))
 
 	// A change another site's page sends with the cookie is refused.
 	resp2, err := tc.Post("/admin/users/alice/disable", nil, cookie, tc.WithHeader("Sec-Fetch-Site", "cross-site"))

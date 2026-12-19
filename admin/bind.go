@@ -154,8 +154,9 @@ func Bind(r azugo.Router, prefix string, adm *Admin, authz Authorizer, opts ...B
 	g.Use(middleware.SecurityHeaders)
 
 	if o.cookie {
-		g.Use(middleware.Auth(a, middleware.Cookie()))
+		// Refused before Auth, so a forged request records no session activity.
 		g.Use(middleware.CrossOriginCookie())
+		g.Use(middleware.Auth(a, middleware.Cookie()))
 	} else {
 		g.Use(middleware.Auth(a))
 	}

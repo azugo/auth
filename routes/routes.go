@@ -318,6 +318,8 @@ func New(a *auth.Auth, opts ...Option) *Handler {
 
 	h.logoutConfirmation = o.logoutConfirmation
 
+	crossOrigin := middleware.CrossOriginCookie()
+
 	h.OIDC.Authorize = h.authorize
 	h.OIDC.AuthorizeCode = h.authorizeCode
 	h.OIDC.Token = h.token
@@ -346,35 +348,35 @@ func New(a *auth.Auth, opts ...Option) *Handler {
 	}
 
 	if a.MFA() != nil {
-		h.MFA.Verify = sameOriginCookie(h.mfaVerify)
-		h.MFA.Begin = sameOriginCookie(h.mfaBegin)
-		h.MFA.Resend = sameOriginCookie(h.mfaResend)
+		h.MFA.Verify = crossOrigin(h.mfaVerify)
+		h.MFA.Begin = crossOrigin(h.mfaBegin)
+		h.MFA.Resend = crossOrigin(h.mfaResend)
 		h.MFA.Status = h.mfaStatus
 		h.MFA.Callback = h.mfaCallback
 		h.MFA.Methods = h.mfaMethods
-		h.MFA.Enroll = sameOriginCookie(h.mfaEnroll)
-		h.MFA.EnrollFinish = sameOriginCookie(h.mfaEnrollFinish)
+		h.MFA.Enroll = crossOrigin(h.mfaEnroll)
+		h.MFA.EnrollFinish = crossOrigin(h.mfaEnrollFinish)
 		h.MFA.EnrollRevoke = h.mfaEnrollRevoke
 		h.MFA.EnrollmentRevoke = h.mfaEnrollmentRevoke
 	}
 
 	if a.APIKeys() != nil {
 		h.APIKeys.List = h.listAPIKeys
-		h.APIKeys.Create = sameOriginCookie(h.createAPIKey)
+		h.APIKeys.Create = crossOrigin(h.createAPIKey)
 		h.APIKeys.Revoke = h.revokeAPIKey
-		h.APIKeys.Rotate = sameOriginCookie(h.rotateAPIKey)
+		h.APIKeys.Rotate = crossOrigin(h.rotateAPIKey)
 	}
 
 	h.Session.Get = h.getSession
 	h.Session.Delete = h.deleteSession
-	h.Session.Activity = sameOriginCookie(h.sessionActivity)
+	h.Session.Activity = crossOrigin(h.sessionActivity)
 
 	if _, ok := a.Users().(auth.Registerer); ok {
 		h.Account.Register = h.register
 	}
 
 	if _, ok := a.Users().(auth.PasswordChanger); ok {
-		h.Account.ChangePassword = sameOriginCookie(h.changePassword)
+		h.Account.ChangePassword = crossOrigin(h.changePassword)
 	}
 
 	if _, ok := a.Users().(auth.PasswordResetter); ok {
@@ -396,12 +398,12 @@ func New(a *auth.Auth, opts ...Option) *Handler {
 	if len(a.ContactChannels()) > 0 {
 		h.Account.VerifyContact = h.verifyContact
 		h.Account.Contacts = h.contacts
-		h.Account.AddContact = sameOriginCookie(h.addContact)
+		h.Account.AddContact = crossOrigin(h.addContact)
 	}
 
 	if _, ok := a.Users().(auth.ContactManager); ok {
-		h.Account.PrimaryContact = sameOriginCookie(h.primaryContact)
-		h.Account.RemoveContact = sameOriginCookie(h.removeContact)
+		h.Account.PrimaryContact = crossOrigin(h.primaryContact)
+		h.Account.RemoveContact = crossOrigin(h.removeContact)
 	}
 
 	if _, ok := a.Sessions().(session.Lister); ok {
@@ -410,16 +412,16 @@ func New(a *auth.Auth, opts ...Option) *Handler {
 	}
 
 	if len(a.LoginSteps()) > 0 {
-		h.Session.ResolveStep = sameOriginCookie(h.resolveStep)
+		h.Session.ResolveStep = crossOrigin(h.resolveStep)
 	}
 
 	if a.SessionSwitching() {
-		h.Session.Switch = sameOriginCookie(h.switchSession)
+		h.Session.Switch = crossOrigin(h.switchSession)
 	}
 
 	if a.StepUpEnabled() {
-		h.Session.Reauth = sameOriginCookie(h.reauth)
-		h.Session.ReauthVerify = sameOriginCookie(h.reauthVerify)
+		h.Session.Reauth = crossOrigin(h.reauth)
+		h.Session.ReauthVerify = crossOrigin(h.reauthVerify)
 	}
 
 	return h

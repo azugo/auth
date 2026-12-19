@@ -1,30 +1,25 @@
 package middleware
 
 import (
+	"azugo.io/auth"
 	"azugo.io/auth/dpop"
 
 	"azugo.io/azugo"
-	"azugo.io/azugo/middleware"
 	"azugo.io/core/http"
 )
 
-// CrossOriginCookie refuses a state-changing request a page of another origin sent with the
-// session cookie as its credential, through azugo's middleware.CrossOriginProtection; a request
-// carrying an Authorization credential passes, as the browser does not attach one on its own.
+// CrossOriginCookie refuses a request without an Authorization credential, which no browser
+// attaches on its own, unless the browser proves it same-origin.
 func CrossOriginCookie() azugo.RequestHandlerFunc {
-	protect := middleware.CrossOriginProtection()
-
 	return func(next azugo.RequestHandler) azugo.RequestHandler {
-		guarded := protect(next)
-
 		return func(ctx *azugo.Context) {
-			if tok, _ := dpop.Credential(ctx.Header.Get(http.HeaderAuthorization)); tok != "" {
-				next(ctx)
+			if tok, _ := dpop.Credential(ctx.Header.Get(http.HeaderAuthorization)); tok == "" && !ctx.IsSameOrigin() {
+				ctx.Error(auth.NewOAuthError(http.StatusForbidden, auth.ErrCodeAccessDenied, "cross-site request"))
 
 				return
 			}
 
-			guarded(ctx)
+			next(ctx)
 		}
 	}
 }
