@@ -75,7 +75,11 @@ func (extUsers) GetUser(_ context.Context, id string) (auth.UserInfo, error) {
 	return auth.UserInfo{ID: id, Name: "Ext Alice", Scope: "openid"}, nil
 }
 
-func (extUsers) FindOrCreateUser(_ context.Context, _ string, info auth.UserInfo) (auth.UserInfo, error) {
+func (extUsers) FindExternalUser(_ context.Context, _ string, info auth.UserInfo) (auth.UserInfo, error) {
+	return info, nil
+}
+
+func (extUsers) CreateExternalUser(_ context.Context, _ string, info auth.UserInfo) (auth.UserInfo, error) {
 	return info, nil
 }
 

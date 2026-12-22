@@ -20,7 +20,6 @@ import (
 	"azugo.io/auth/token"
 
 	"azugo.io/core/cache"
-
 	"github.com/go-quicktest/qt"
 	"github.com/golang-jwt/jwt/v5"
 )
@@ -219,6 +218,25 @@ func TestRefreshRotatesCookie(t *testing.T) {
 	info, _, err := a.IntrospectToken(context.Background(), refresh.Cookie.Value)
 	qt.Assert(t, qt.IsNil(err))
 	qt.Check(t, qt.Equals(info.ID, "u1"))
+}
+
+func TestRefreshConfidentialClientAuthenticates(t *testing.T) {
+	a := newServiceTestAuth(t, bffClient(t, "s3cret"))
+	ctx := context.Background()
+
+	login, err := a.Login(ctx, LoginRequest{Credentials: ClientCredentials{ClientID: "bff", Secret: "s3cret"}, Username: "alice", Password: "secret123"})
+	qt.Assert(t, qt.IsNil(err))
+
+	// The session cookie alone does not yield the confidential client's tokens.
+	_, err = a.Refresh(ctx, RefreshRequest{Token: login.Cookie.Value})
+	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeInvalidClient))
+
+	_, err = a.Refresh(ctx, RefreshRequest{Token: login.Cookie.Value, Credentials: ClientCredentials{ClientID: "bff", Secret: "wrong"}})
+	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeInvalidClient))
+
+	refresh, err := a.Refresh(ctx, RefreshRequest{Token: login.Cookie.Value, Credentials: ClientCredentials{ClientID: "bff", Secret: "s3cret"}})
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.Not(qt.Equals(refresh.AccessToken, "")))
 }
 
 func TestRefreshReplayOfRotatedCookieFailsClosed(t *testing.T) {

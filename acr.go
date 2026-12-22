@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"cmp"
 	"slices"
 	"strings"
 
@@ -145,11 +146,7 @@ func (a *Auth) resolveTargetACR(cl *client.Client, req acrRequest, reachable fun
 
 // primaryMethod returns the primary authentication method that established session.
 func primaryMethod(sess *session.Session) string {
-	if sess.AuthProvider != "" {
-		return sess.AuthProvider
-	}
-
-	return client.AuthMethodPassword
+	return cmp.Or(sess.AuthProvider, sess.Authenticator, client.AuthMethodPassword)
 }
 
 // levelSatisfied reports whether session already meets required level.

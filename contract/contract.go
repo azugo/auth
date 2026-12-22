@@ -182,7 +182,11 @@ func (info UserInfo) ToUser() *user.Basic {
 // Contacts from an IdP arrive unverified unless its TrustVerifiedContacts is set; the IdP's own
 // flags are in info.Claims ("email_verified", "phone_number_verified") for the app to trust.
 type ExternalUserProvider interface {
-	FindOrCreateUser(ctx context.Context, method string, info UserInfo) (UserInfo, error)
+	// FindExternalUser returns the account info identifies, or ErrUserNotFound when there is none.
+	FindExternalUser(ctx context.Context, method string, info UserInfo) (UserInfo, error)
+	// CreateExternalUser creates an account for info once FindExternalUser found none, or returns
+	// ErrUserAlreadyExists when a concurrent sign-in created it first.
+	CreateExternalUser(ctx context.Context, method string, info UserInfo) (UserInfo, error)
 }
 
 // Registerer is an optional UserProvider for registering new user accounts.
@@ -263,4 +267,17 @@ type RegistrationRequest struct {
 	// Contacts maps a channel to the address given for it, e.g. {"email": "...", "phone": "..."}.
 	Contacts map[string]string
 	Extra    map[string]any // custom data needed for registration
+}
+
+// DeliveryOrigin describes the request a background delivery was started from, since the
+// delivery runs after that request ended.
+type DeliveryOrigin struct {
+	RequestID      string
+	TraceID        string
+	SpanID         string
+	IP             string
+	UserAgent      string
+	AcceptLanguage string
+	// BaseURL is the scheme and host the request reached, e.g. to pick a tenant.
+	BaseURL string
 }

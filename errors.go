@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"azugo.io/auth/apikey"
+	"azugo.io/auth/authn"
 	"azugo.io/auth/client"
 	"azugo.io/auth/contract"
 	"azugo.io/auth/dpop"
@@ -213,6 +214,10 @@ func NewOAuthErrorFrom(err error) error {
 		return newOAuthErrorWrapped(http.StatusConflict, ErrCodeInvalidRequest, "account already exists", err)
 	case errors.Is(err, provider.ErrNotFound):
 		return newOAuthErrorWrapped(http.StatusNotFound, ErrCodeInvalidRequest, "unknown provider", err)
+	case errors.Is(err, authn.ErrUnknownMethod):
+		return newOAuthErrorWrapped(http.StatusNotFound, ErrCodeInvalidRequest, "unknown authenticator", err)
+	case errors.Is(err, authn.ErrInvalidHint):
+		return newOAuthErrorWrapped(http.StatusBadRequest, ErrCodeInvalidRequest, "invalid identifier", err)
 	case errors.Is(err, provider.ErrLinkNotFound):
 		return newOAuthErrorWrapped(http.StatusNotFound, ErrCodeInvalidRequest, "identity link not found", err)
 	case errors.Is(err, provider.ErrIdentityLinked):

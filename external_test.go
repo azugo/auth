@@ -10,6 +10,7 @@ import (
 
 	"azugo.io/auth/client"
 	"azugo.io/auth/contract"
+	"azugo.io/auth/event"
 	"azugo.io/auth/provider"
 	"azugo.io/auth/session"
 
@@ -80,13 +81,17 @@ func init() {
 	provider.Register("fakelogout", fakeExtDriver{logout: true})
 }
 
-// extTestUsers resolves external identities to local users via FindOrCreateUser.
+// extTestUsers resolves every external identity to an existing local user.
 type extTestUsers struct {
 	fakeUsers
 }
 
-func (f extTestUsers) FindOrCreateUser(_ context.Context, _ string, info UserInfo) (UserInfo, error) {
+func (f extTestUsers) FindExternalUser(_ context.Context, _ string, info UserInfo) (UserInfo, error) {
 	return UserInfo{ID: "local-" + info.ID, Name: info.Name, Contacts: info.Contacts, Scope: info.Scope}, nil
+}
+
+func (f extTestUsers) CreateExternalUser(ctx context.Context, method string, info UserInfo) (UserInfo, error) {
+	return f.FindExternalUser(ctx, method, info)
 }
 
 func (f extTestUsers) GetUser(ctx context.Context, id string) (UserInfo, error) {
@@ -166,6 +171,19 @@ func TestExternalLoginFlow(t *testing.T) {
 	qt.Assert(t, qt.IsNil(err))
 	qt.Check(t, qt.Equals(info.ID, "local-ext-1"))
 	qt.Check(t, qt.Equals(sess.AuthProvider, "corp"))
+}
+
+func TestExternalLoginConfidentialClientGetsNoTokens(t *testing.T) {
+	a := newExternalTestAuth(t, []contract.ExternalProviderConfig{extProviderEntry("corp", "fake")}, nil, bffClient(t, "s3cret"))
+
+	state, binding := beginAndExtractState(t, a, "corp", "bff", "")
+
+	// The callback never proved the client, so it answers with the session cookie only.
+	res, err := a.ExternalCallback(context.Background(), ExternalCallbackRequest{Provider: "corp", State: state, Binding: binding, Code: "code-1", BaseURL: "https://app.example"})
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.IsNotNil(res.Login))
+	qt.Check(t, qt.Equals(res.Login.AccessToken, ""))
+	qt.Assert(t, qt.IsNotNil(res.Login.Cookie))
 }
 
 func TestExternalLoginUnknownProviderAndDisallowedMethod(t *testing.T) {
@@ -314,17 +332,17 @@ func TestExternalRelinkPolicyAllowsMove(t *testing.T) {
 	qt.Check(t, qt.HasLen(links, 0))
 }
 
-// seenExtUsers records the identity FindOrCreateUser receives.
+// seenExtUsers records the identity FindExternalUser receives.
 type seenExtUsers struct {
 	extTestUsers
 
 	seen *UserInfo
 }
 
-func (f seenExtUsers) FindOrCreateUser(ctx context.Context, method string, info UserInfo) (UserInfo, error) {
+func (f seenExtUsers) FindExternalUser(ctx context.Context, method string, info UserInfo) (UserInfo, error) {
 	*f.seen = info
 
-	return f.extTestUsers.FindOrCreateUser(ctx, method, info)
+	return f.extTestUsers.FindExternalUser(ctx, method, info)
 }
 
 func TestExternalContactsArriveUnverifiedUnlessTrusted(t *testing.T) {
@@ -644,7 +662,7 @@ func TestExternalLoginRequiresExternalUserProvider(t *testing.T) {
 	cfg := validConfig()
 	cfg.Providers = []contract.ExternalProviderConfig{extProviderEntry("corp", "fake")}
 
-	// Without FindOrCreateUser and without an identity store no external login can ever succeed.
+	// Without an ExternalUserProvider and without an identity store no external login can ever succeed.
 	_, err := New(newApp(t), cfg, plain, session.NewMemoryStore(), client.NewMemoryRegistry(extPortalClient()))
 	qt.Check(t, qt.IsNotNil(err))
 
@@ -920,4 +938,185 @@ func TestExternalLoginClearsLoginLockout(t *testing.T) {
 	qt.Assert(t, qt.IsNil(err))
 
 	qt.Check(t, qt.IsNil(a.checkThrottle(ctx, keys, "", "")))
+}
+
+// abortingTx marks a unit of work aborted once a create in it fails, like a SQL unique violation.
+type abortingTx struct {
+	runs int
+}
+
+type abortedKey struct{}
+
+func (tx *abortingTx) RunInTx(ctx context.Context, fn func(ctx context.Context) error) error {
+	tx.runs++
+
+	return fn(context.WithValue(ctx, abortedKey{}, new(bool)))
+}
+
+// conflictUsers loses the create race and refuses reads in an aborted transaction.
+type conflictUsers struct {
+	extTestUsers
+
+	finds   *int
+	created error
+	findErr error
+}
+
+func (u conflictUsers) FindExternalUser(ctx context.Context, _ string, info UserInfo) (UserInfo, error) {
+	if aborted, _ := ctx.Value(abortedKey{}).(*bool); aborted != nil && *aborted {
+		return UserInfo{}, errors.New("transaction aborted")
+	}
+
+	*u.finds++
+
+	switch {
+	case *u.finds == 1:
+		return UserInfo{}, ErrUserNotFound
+	case u.findErr != nil:
+		return UserInfo{}, u.findErr
+	case u.created != ErrUserAlreadyExists:
+		return UserInfo{}, ErrUserNotFound
+	}
+
+	return UserInfo{ID: "local-" + info.ID, Scope: "openid"}, nil
+}
+
+func (u conflictUsers) CreateExternalUser(ctx context.Context, _ string, _ UserInfo) (UserInfo, error) {
+	if aborted, _ := ctx.Value(abortedKey{}).(*bool); aborted != nil {
+		*aborted = true
+	}
+
+	return UserInfo{}, u.created
+}
+
+func TestExternalUserCreateRaceRetriesUnit(t *testing.T) {
+	ctx := context.Background()
+	info := UserInfo{ID: "bob"}
+	boom := errors.New("boom")
+
+	for _, tc := range []struct {
+		name    string
+		created error
+		findErr error
+		wantErr error
+		runs    int
+	}{
+		{name: "lost race finds the account", created: ErrUserAlreadyExists, runs: 2},
+		{name: "contact held by another account", created: &ContactTakenError{Channel: ChannelEmail}, wantErr: ErrUserAlreadyExists, runs: 1},
+		{name: "find error surfaces", created: ErrUserAlreadyExists, findErr: boom, wantErr: boom, runs: 2},
+		{name: "other create error", created: boom, wantErr: boom, runs: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			finds := 0
+			tx := &abortingTx{}
+			users := conflictUsers{extTestUsers: extTestUsers{fakeUsers{users: map[string]UserInfo{}}}, finds: &finds, created: tc.created, findErr: tc.findErr}
+
+			a, err := New(newApp(t), validConfig(), users, session.NewMemoryStore(), client.NewMemoryRegistry(), Transactor(tx))
+			qt.Assert(t, qt.IsNil(err))
+
+			user, err := a.resolveExternalUser(ctx, &client.Client{ID: "web", RegistrationPolicy: client.RegistrationPolicySignIn}, "idp", info, "")
+			qt.Check(t, qt.Equals(tx.runs, tc.runs))
+
+			if tc.wantErr != nil {
+				qt.Check(t, qt.ErrorIs(err, tc.wantErr))
+
+				return
+			}
+
+			qt.Assert(t, qt.IsNil(err))
+			qt.Check(t, qt.Equals(user.ID, "local-bob"))
+		})
+	}
+}
+
+func TestExternalUserCreateIsAudited(t *testing.T) {
+	var created []string
+
+	var types []string
+
+	users := mailboxUsers{extTestUsers: extTestUsers{fakeUsers{users: map[string]UserInfo{}}}, created: &created}
+	sink := Events(event.SinkFunc(func(_ context.Context, e event.Event) {
+		types = append(types, e.Type)
+	}))
+
+	a, err := New(newApp(t), validConfig(), users, session.NewMemoryStore(), client.NewMemoryRegistry(), sink)
+	qt.Assert(t, qt.IsNil(err))
+
+	// A first-time sign-in records the new account; a known one records nothing.
+	_, err = a.resolveExternalUser(context.Background(), &client.Client{ID: "web", RegistrationPolicy: client.RegistrationPolicySignIn}, "idp", UserInfo{ID: "bob@example.com"}, "")
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.DeepEquals(types, []string{event.TypeUserRegistered}))
+
+	types = nil
+	_, err = a.resolveExternalUser(context.Background(), &client.Client{ID: "web", RegistrationPolicy: client.RegistrationPolicySignIn}, "idp", UserInfo{ID: "alice@example.com"}, "")
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.HasLen(types, 0))
+}
+
+func TestExternalUserFollowsRegistrationPolicy(t *testing.T) {
+	ctx := context.Background()
+
+	for policy, registers := range map[client.RegistrationPolicy]bool{client.RegistrationPolicyDisabled: false, "sign-in": false, client.RegistrationPolicyRequireLogin: true, client.RegistrationPolicySignIn: true} {
+		var created []string
+
+		cfg := validConfig()
+		cfg.Throttle.RegistrationMax = 1
+
+		users := mailboxUsers{extTestUsers: extTestUsers{fakeUsers{users: map[string]UserInfo{}}}, created: &created}
+		cl := &client.Client{ID: "web", RegistrationPolicy: policy}
+
+		a, err := New(newApp(t), cfg, users, session.NewMemoryStore(), client.NewMemoryRegistry(cl))
+		qt.Assert(t, qt.IsNil(err))
+
+		// An existing account signs in whatever the policy.
+		_, err = a.resolveExternalUser(ctx, cl, "idp", UserInfo{ID: "alice@example.com"}, "198.51.100.7")
+		qt.Check(t, qt.IsNil(err), qt.Commentf("policy %q", policy))
+
+		_, err = a.resolveExternalUser(ctx, cl, "idp", UserInfo{ID: "bob@example.com"}, "198.51.100.7")
+		if !registers {
+			qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeAccessDenied), qt.Commentf("policy %q", policy))
+			qt.Check(t, qt.HasLen(created, 0))
+
+			continue
+		}
+
+		// A new identity registers, charged to the registration cap.
+		qt.Check(t, qt.IsNil(err))
+		_, err = a.resolveExternalUser(ctx, cl, "idp", UserInfo{ID: "carol@example.com"}, "198.51.100.7")
+		qt.Check(t, qt.ErrorMatches(err, ".*too many attempts"))
+		qt.Check(t, qt.DeepEquals(created, []string{"bob@example.com"}))
+	}
+}
+
+func TestExternalUserRaceRefundsRegistration(t *testing.T) {
+	cfg := validConfig()
+	cfg.Throttle.RegistrationMax = 1
+
+	finds := 0
+	users := conflictUsers{extTestUsers: extTestUsers{fakeUsers{users: map[string]UserInfo{}}}, finds: &finds, created: ErrUserAlreadyExists}
+	cl := &client.Client{ID: "web", RegistrationPolicy: client.RegistrationPolicySignIn}
+
+	a, err := New(newApp(t), cfg, users, session.NewMemoryStore(), client.NewMemoryRegistry(cl), Transactor(&abortingTx{}))
+	qt.Assert(t, qt.IsNil(err))
+
+	// Each sign-in loses the race and finds the account the other created; neither is charged.
+	for _, subject := range []string{"bob", "carol"} {
+		finds = 0
+		_, err := a.resolveExternalUser(context.Background(), cl, "idp", UserInfo{ID: subject}, "198.51.100.7")
+		qt.Check(t, qt.IsNil(err), qt.Commentf("subject %q", subject))
+	}
+}
+
+func TestExternalCallbackRefusesUnregisteredIdentity(t *testing.T) {
+	var created []string
+
+	users := mailboxUsers{extTestUsers: extTestUsers{fakeUsers{users: map[string]UserInfo{}}}, created: &created}
+	a := newExternalTestAuth(t, []contract.ExternalProviderConfig{extProviderEntry("corp", "fake")}, users, extPortalClient())
+
+	state, binding := beginAndExtractState(t, a, "corp", "portal", "")
+
+	// The client allows no self-registration, so an unknown IdP identity gets no account.
+	_, err := a.ExternalCallback(context.Background(), ExternalCallbackRequest{Provider: "corp", State: state, Binding: binding, Code: "code-1", BaseURL: "https://app.example"})
+	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeAccessDenied))
+	qt.Check(t, qt.HasLen(created, 0))
 }

@@ -81,7 +81,11 @@ func (d testDeliverer) Available(info UserInfo) bool {
 	return len(info.Contacts[ChannelEmail]) > 0
 }
 
-func (d testDeliverer) Deliver(_ context.Context, info UserInfo, req *reset.Request, secret string) error {
+func (d testDeliverer) Deliver(_ context.Context, msg reset.Message) error {
+	info := msg.Info
+	req := msg.Request
+	secret := msg.Secret
+
 	d.users.mu.Lock()
 	d.users.delivered[info.ID] = append(d.users.delivered[info.ID], secret)
 	d.users.requests[info.ID] = req.ID
@@ -770,6 +774,20 @@ func requestReset(t *testing.T, a *Auth, identifier, method string) PasswordRese
 // confirmReset submits the proof for the reset behind tok.
 func confirmReset(a *Auth, tok string, response map[string]any, password string) (LoginResult, error) {
 	return a.ResetPassword(context.Background(), PasswordResetConfirmRequest{Token: tok, Response: response, NewPassword: password})
+}
+
+func TestPasswordResetConfidentialClientGetsNoTokens(t *testing.T) {
+	a, users := newAccountTestAuth(t, bffClient(t, "s3cret"))
+
+	res, err := a.RequestPasswordReset(context.Background(), PasswordResetRequest{Credentials: ClientCredentials{ClientID: "bff", Secret: "s3cret"}, Identifier: "alice@example.com"})
+	qt.Assert(t, qt.IsNil(err))
+
+	// The reset link proves only the user, so the client gets its session cookie, not tokens.
+	done, err := confirmReset(a, res.Token, map[string]any{"token": users.awaitDelivery(t)}, "brandnew1")
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.Equals(done.AccessToken, ""))
+	qt.Check(t, qt.Equals(done.IDToken, ""))
+	qt.Assert(t, qt.IsNotNil(done.Cookie))
 }
 
 func TestPasswordResetRoundTrip(t *testing.T) {

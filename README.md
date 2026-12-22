@@ -37,7 +37,38 @@ v4.local tokens.
   addresses are used for communication. `/userinfo` releases the preferred `email` /
   `phone_number` (verified primary first) with their `_verified` flags under the `email` /
   `phone` scopes.
-* Contacts from an external IdP reach `auth.ExternalUserProvider.FindOrCreateUser` unverified;
+* Passwordless sign-in (`authn` package): an authenticator proves the user's identity without a
+  password or an IdP redirect. `POST /authn/{method}/begin` (`client_id`, `hint`, `return_to`,
+  `acr_values`) answers `{"state", "interaction", "data"}` and binds the sign-in to the browser
+  with a cookie; `POST /authn/{method}/finish` (`state`, `response`) or, for a link method,
+  `GET /authn/{method}/finish?state=...&token=...` completes it in that same browser only and
+  starts the session through the normal login path (MFA, ACR, login steps, response mode). The
+  GET link is a browser navigation, so it always answers with the session cookie and a redirect
+  to `return_to` (or the step page), never tokens, whatever the client's response mode; a
+  JSON-mode SPA picks the session up from the cookie. A confidential JSON-mode client never gets
+  tokens from a passwordless or external sign-in, only the session cookie, and refreshing that
+  cookie into tokens (`POST /authorize`) needs its client credentials. Each flow is single use. The method name goes in `Client.AllowedAuthMethods` and
+  `ACRLevelConfig.AuthMethods` like a provider name, and its amr is recorded on the session.
+  The email magic link is built in code with your mailer:
+  `auth.AuthenticatorRegistry(authn.Authenticators(map[string]authn.Authenticator{"email": maglink.New(mailer)}))`.
+  It sends a link to the address given, whether or not an account has it, so the response
+  reveals nothing; your `maglink.Mailer` may skip addresses it does not serve. The verified
+  address reaches `auth.ExternalUserProvider.FindExternalUser` as a verified email contact; an
+  unknown one is created through `CreateExternalUser` only when the client's
+  `RegistrationPolicy` is `require_login` or `sign_in` (either signs the new account in),
+  charged to the registration cap. `CreateExternalUser` returns `auth.ErrUserAlreadyExists`
+  when a concurrent sign-in created the account first; the library then finds it instead.
+  Configured drivers (`authenticators` entries) resolve per request like external providers;
+  `auth.New` opens them once to log a misconfiguration at startup, and refuses to start when
+  authenticators, configured or registered in code, have no `ExternalUserProvider`.
+  Begin and finish refuse POSTs from pages of another origin; an SPA on another origin (such
+  as a sibling subdomain) is allowed with `routes.TrustedOrigins{"https://app.example.com"}`,
+  which also admits it to the session-cookie routes (MFA, steps). For a cross-site origin set
+  `AUTH_SAME_SITE=none`, which the binding cookie then keeps.
+* Contacts from an external IdP reach `auth.ExternalUserProvider.FindExternalUser` (and
+  `CreateExternalUser` when no account exists) unverified. Like passwordless sign-in, an external
+  login creates an account only when the client's `RegistrationPolicy` is `require_login` or
+  `sign_in`, charged to the registration cap; otherwise an unknown identity gets 403;
   the IdP's `email_verified` / `phone_number_verified` stay in `UserInfo.Claims` for the app to
   decide on, or set `trust_verified_contacts` on a provider to keep its flags.
 * Opt-in contact verification per channel (`auth.ContactVerification(auth.ChannelEmail, method)`,
@@ -204,6 +235,10 @@ See `_examples/portal` for a complete server-side-rendered app wiring all of the
 * `AUTH_CODE_TTL` - Authorization-code lifetime. Default `60s`.
 * `AUTH_EXTERNAL_STATE_TTL` - Time a user has to complete an external IdP round-trip, from redirect
   to callback. Default `15m`.
+* `AUTH_AUTHENTICATOR_STATE_TTL` - Time a user has to complete a passwordless sign-in, e.g. to
+  follow a mailed link. Default `15m`.
+* `AUTH_DELIVERY_SHUTDOWN_TIMEOUT` - How long app shutdown waits for sign-in links, reset and
+  verification messages still being sent before cancelling them. Default `10s`.
 * `AUTH_PASSWORD_RESET_TTL` - Lifetime of a password-reset token. Default `1h`.
 * `AUTH_CONTACT_VERIFICATION_TTL` - Lifetime of a contact verification request. Default `24h`.
 * `AUTH_PASSWORD_MIN_LENGTH` / `AUTH_PASSWORD_MAX_LENGTH` - Length bounds of the default password
@@ -224,8 +259,10 @@ See `_examples/portal` for a complete server-side-rendered app wiring all of the
 * `AUTH_THROTTLE_LOCKOUT_TTL` - How long a key stays blocked once it hits the limit. Default `15m`.
 * `AUTH_THROTTLE_MFA_RESEND_COOLDOWN` - MFA code resend cooldown. Default `60s`.
 * `AUTH_THROTTLE_MFA_MAX_RESENDS` - Maximum MFA code resends. Default `3`.
-* `AUTH_THROTTLE_EXTERNAL_START_MAX` - External IdP round-trips one caller may start per
+* `AUTH_THROTTLE_EXTERNAL_START_MAX` - External IdP round-trips and passwordless sign-ins one caller may start per
   `AUTH_THROTTLE_WINDOW`, bounding unauthenticated growth of the round-trip state cache. Default `300`; a negative value disables the cap.
+* `AUTH_THROTTLE_AUTHENTICATOR_SEND_MAX` - Sign-in messages, such as magic links, sent to one
+  address per `AUTH_THROTTLE_WINDOW`. Default `5`; a negative value disables the cap.
 * `AUTH_THROTTLE_REGISTRATION_MAX` - Accounts one caller may register per `AUTH_THROTTLE_WINDOW`,
   created or rejected alike. Default `20`; a negative value disables the cap.
 * `AUTH_THROTTLE_CONTACT_DELIVERY_MAX` - Verification messages one account has sent to a contact

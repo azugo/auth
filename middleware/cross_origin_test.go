@@ -10,7 +10,7 @@ import (
 
 func TestCrossOriginCookie(t *testing.T) {
 	app := newTestApp(t)
-	app.Use(CrossOriginCookie())
+	app.Use(CrossOriginCookie("https://app.example.com"))
 	app.Post("/", func(ctx *azugo.Context) { ctx.Text("ok") })
 	app.Get("/", func(ctx *azugo.Context) { ctx.Text("ok") })
 
@@ -27,6 +27,8 @@ func TestCrossOriginCookie(t *testing.T) {
 		"unproven origin change":   {want: 403},
 		"cross-site bearer change": {opts: []azugo.TestClientOption{crossSite, tc.WithHeader("Authorization", "Bearer tok")}, want: 200},
 		"cross-site read":          {get: true, opts: []azugo.TestClientOption{crossSite}, want: 403},
+		"trusted origin change":    {opts: []azugo.TestClientOption{tc.WithHeader("Sec-Fetch-Site", "same-site"), tc.WithHeader("Origin", "https://App.example.com")}, want: 200},
+		"untrusted origin change":  {opts: []azugo.TestClientOption{tc.WithHeader("Sec-Fetch-Site", "same-site"), tc.WithHeader("Origin", "https://evil.example.com")}, want: 403},
 		"same-origin read":         {get: true, opts: []azugo.TestClientOption{tc.WithHeader("Sec-Fetch-Site", "same-origin")}, want: 200},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -44,6 +46,11 @@ func TestCrossOriginCookie(t *testing.T) {
 			defer fasthttp.ReleaseResponse(resp)
 			qt.Assert(t, qt.IsNil(err))
 			qt.Check(t, qt.Equals(resp.StatusCode(), tt.want))
+
+			// A refusal answers like azugo's CrossOriginProtection.
+			if tt.want == 403 {
+				qt.Check(t, qt.StringContains(string(resp.Body()), "cross-origin request"))
+			}
 		})
 	}
 }

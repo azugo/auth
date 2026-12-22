@@ -90,8 +90,8 @@ func (s *contactStubUsers) VerifyPassword(_ context.Context, _, password string)
 
 func (s *contactStubUsers) Available(auth.UserInfo) bool { return true }
 
-func (s *contactStubUsers) Deliver(_ context.Context, _ auth.UserInfo, _ *reset.Request, secret string) error {
-	s.codes <- secret
+func (s *contactStubUsers) Deliver(_ context.Context, msg reset.Message) error {
+	s.codes <- msg.Secret
 
 	return nil
 }

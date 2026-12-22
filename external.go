@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"azugo.io/auth/client"
 	"azugo.io/auth/contract"
 	"azugo.io/auth/event"
 	"azugo.io/auth/provider"
@@ -285,7 +286,12 @@ func (a *Auth) ExternalCallback(ctx context.Context, in ExternalCallbackRequest)
 		return res, nil
 	}
 
-	info, err = a.resolveExternalUser(ctx, in.Provider, info)
+	cl, err := a.clients.GetClient(ctx, st.ClientID)
+	if err != nil {
+		return ExternalCallbackResult{}, NewOAuthErrorFrom(err)
+	}
+
+	info, err = a.resolveExternalUser(ctx, cl, in.Provider, info, in.IP)
 	if err != nil {
 		return ExternalCallbackResult{}, NewOAuthErrorFrom(err)
 	}
@@ -429,7 +435,7 @@ func (a *Auth) mapExternalClaims(ctx context.Context, cfg *contract.ExternalProv
 	return info, nil
 }
 
-func (a *Auth) resolveExternalUser(ctx context.Context, providerName string, info UserInfo) (UserInfo, error) {
+func (a *Auth) resolveExternalUser(ctx context.Context, cl *client.Client, providerName string, info UserInfo, ip string) (UserInfo, error) {
 	subject := info.ID
 
 	if a.identities != nil {
@@ -460,16 +466,53 @@ func (a *Auth) resolveExternalUser(ctx context.Context, providerName string, inf
 
 	var resolved UserInfo
 
+	// The registration cap is charged once and kept only when this call created the account.
+	var charged, created bool
+
 	// The user and the link to it are stored together.
-	if err := a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
+	unit := func(ctx context.Context) ([]event.Event, error) {
+		var events []event.Event
+
 		var err error
 
-		if resolved, err = resolver.FindOrCreateUser(ctx, providerName, info); err != nil {
+		created = false
+
+		resolved, err = resolver.FindExternalUser(ctx, providerName, info)
+
+		// A new account follows the client's registration policy and the registration cap.
+		if errors.Is(err, ErrUserNotFound) {
+			if !cl.RegistrationPolicy.AllowsRegistration() {
+				return nil, NewOAuthError(http.StatusForbidden, ErrCodeAccessDenied, "no account for this identity")
+			}
+
+			if ip != "" && !charged {
+				ok, retryAfter, err := a.registrations.Allow(ctx, ip)
+				if err != nil {
+					return nil, err
+				}
+
+				if !ok {
+					a.Emit(ctx, event.Event{Type: event.TypeLockout, ClientID: cl.ID, IP: ip, Detail: map[string]any{"key": "register"}})
+
+					return nil, NewThrottledError(retryAfter)
+				}
+
+				charged = true
+			}
+
+			if resolved, err = resolver.CreateExternalUser(ctx, providerName, info); err == nil {
+				created = true
+
+				events = append(events, event.Event{Type: event.TypeUserRegistered, UserID: resolved.ID, ClientID: cl.ID, IP: ip, Detail: map[string]any{"method": providerName}})
+			}
+		}
+
+		if err != nil {
 			return nil, err
 		}
 
 		if a.identities == nil {
-			return nil, nil
+			return events, nil
 		}
 
 		email, _ := resolved.PreferredContact(ChannelEmail)
@@ -484,8 +527,22 @@ func (a *Auth) resolveExternalUser(ctx context.Context, providerName string, inf
 			return nil, err
 		}
 
-		return []event.Event{{Type: event.TypeIdentityLinked, UserID: resolved.ID, Detail: map[string]any{"provider": providerName, "subject": subject}}}, nil
-	}); err != nil {
+		return append(events, event.Event{Type: event.TypeIdentityLinked, UserID: resolved.ID, Detail: map[string]any{"provider": providerName, "subject": subject}}), nil
+	}
+
+	// A create that lost a race aborts its transaction, so a fresh one finds the winner's account.
+	err := a.RunAudited(ctx, unit)
+
+	var taken *ContactTakenError
+	if errors.Is(err, ErrUserAlreadyExists) && !errors.As(err, &taken) {
+		err = a.RunAudited(ctx, unit)
+	}
+
+	if charged && (err != nil || !created) {
+		_ = a.registrations.Refund(ctx, ip)
+	}
+
+	if err != nil {
 		return UserInfo{}, err
 	}
 
@@ -574,7 +631,7 @@ func (a *Auth) finalizeExternalLogin(ctx context.Context, st externalState, base
 		AMR:          info.AMR,
 	}
 
-	res, err := a.startSession(ctx, sess, cl, "", st.ACR, st.ReturnTo, baseURL, mountPath)
+	res, err := a.startSession(ctx, sess, cookieOnly(cl), false, "", st.ACR, st.ReturnTo, baseURL, mountPath)
 	if err != nil {
 		return LoginResult{}, err
 	}

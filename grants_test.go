@@ -703,6 +703,20 @@ func TestAuthorizationCodeGrantRejectsRedirectURIMismatch(t *testing.T) {
 	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeInvalidGrant))
 }
 
+// bffClient builds a confidential JSON-mode client, as a backend-for-frontend holding a secret.
+func bffClient(t *testing.T, secret string) *client.Client {
+	t.Helper()
+
+	hash, err := password.Hash(secret)
+	qt.Assert(t, qt.IsNil(err))
+
+	return &client.Client{
+		ID: "bff", GrantTypes: []string{client.GrantTypePassword},
+		AllowedAuthMethods: []string{client.AuthMethodPassword, "email", "card", "corp"}, ResponseMode: client.ResponseModeJSON,
+		SecretHash: hash, TokenEndpointAuthMethod: client.TokenEndpointAuthClientSecret,
+	}
+}
+
 // serviceClient builds a confidential client_credentials client with the given secret.
 func serviceClient(t *testing.T, secret string) *client.Client {
 	t.Helper()

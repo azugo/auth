@@ -45,8 +45,10 @@ type Session struct {
 	// AuthProvider is the external provider name that authenticated this session ("" = local
 	// login); used as id_token_hint source for RP-initiated federated logout.
 	AuthProvider string
-	ACR          string   // satisfied authentication context class (trust level)
-	AMR          []string // authentication methods references actually used, e.g. ["pwd","otp"]
+	// Authenticator is the passwordless authenticator that signed the user in ("" = none).
+	Authenticator string
+	ACR           string   // satisfied authentication context class (trust level)
+	AMR           []string // authentication methods references actually used, e.g. ["pwd","otp"]
 	// AuthTime is when the user last authenticated, at login or re-authentication.
 	AuthTime time.Time
 	// AuthMethods are the amr values of that last authentication.

@@ -193,6 +193,42 @@ func TestLoginStepHoldsSessionUntilResolved(t *testing.T) {
 	qt.Check(t, qt.Equals(loginAs(t, a, alice("")).Status, session.StatusActive))
 }
 
+func TestConfidentialClientStepCompletionNeedsProvenClient(t *testing.T) {
+	ctx := context.Background()
+
+	// A login that authenticated the client keeps its tokens through the step.
+	a := newServiceTestAuth(t, bffClient(t, "s3cret"), LoginSteps(newAgreementStep("v1")))
+
+	pending, err := a.Login(ctx, LoginRequest{Credentials: ClientCredentials{ClientID: "bff", Secret: "s3cret"}, Username: "alice", Password: "secret123"})
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.Equals(pending.Status, session.StatusPendingStep))
+
+	res := resolveStep(t, a, pending, "agreement", `{"accept":"v1"}`)
+	qt.Assert(t, qt.Equals(res.Status, session.StatusActive))
+	qt.Check(t, qt.Not(qt.Equals(res.AccessToken, "")))
+
+	// A passwordless sign-in proved only the user, so the step yields the session cookie, not tokens.
+	p, _ := newPasswordlessTestAuth(t, nil, bffClient(t, "s3cret"), LoginSteps(newAgreementStep("v1")))
+
+	begin, err := p.BeginPasswordless(ctx, PasswordlessBeginRequest{Method: "card", ClientID: "bff", Hint: "u1"})
+	qt.Assert(t, qt.IsNil(err))
+
+	finish, err := p.FinishPasswordless(ctx, PasswordlessFinishRequest{Method: "card", State: begin.State, Response: map[string]any{"answer": "ok"}, Binding: begin.Cookie.Value})
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.Equals(finish.Login.Status, session.StatusPendingStep))
+
+	done := resolveStep(t, p, finish.Login, "agreement", `{"accept":"v1"}`)
+	qt.Assert(t, qt.Equals(done.Status, session.StatusActive))
+	qt.Check(t, qt.Equals(done.AccessToken, ""))
+	qt.Check(t, qt.Equals(done.IDToken, ""))
+	qt.Assert(t, qt.IsNotNil(done.Cookie))
+
+	// The client's own credentials turn that session into tokens.
+	refresh, err := p.Refresh(ctx, RefreshRequest{Token: done.Cookie.Value, Credentials: ClientCredentials{ClientID: "bff", Secret: "s3cret"}})
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.Not(qt.Equals(refresh.AccessToken, "")))
+}
+
 func TestLoginStepsRunInOrderAndResolveOnce(t *testing.T) {
 	tenants := &tenantStep{tenants: []string{"acme", "globex"}}
 	a := newServiceTestAuth(t, mfaClient(client.MFAPolicyDisabled), LoginSteps(tenants, newAgreementStep("v1")))

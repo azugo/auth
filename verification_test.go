@@ -407,8 +407,10 @@ func TestRegistrationConflictOnAnotherVerifiedChannelNotifiesItsOwner(t *testing
 	users.setContacts("fresh", ChannelPhone, Contact{Address: "+37120000000", Verified: true})
 
 	// The email is new, the phone belongs to fresh, who is told about it.
-	taken, err := a.Register(context.Background(), RegisterRequest{Credentials: ClientCredentials{ClientID: "spa"}, Username: "newbie",
-		Contacts: map[string]string{ChannelEmail: "newbie@example.com", ChannelPhone: "+37120000000"}, Password: "pw123456"})
+	taken, err := a.Register(context.Background(), RegisterRequest{
+		Credentials: ClientCredentials{ClientID: "spa"}, Username: "newbie",
+		Contacts: map[string]string{ChannelEmail: "newbie@example.com", ChannelPhone: "+37120000000"}, Password: "pw123456",
+	})
 	qt.Assert(t, qt.IsNil(err))
 	qt.Check(t, qt.DeepEquals(uniform(t, taken), RegisterResult{Accepted: true, Interaction: reset.InteractionCode}))
 
@@ -423,8 +425,10 @@ func TestRegistrationConflictOnUnverifiedChannelAnswersOpenly(t *testing.T) {
 	a, _ := newVerificationTestAuth(t, registeringClient(), false)
 
 	// Phone has no verification, so its conflict is answered as without any.
-	_, err := a.Register(context.Background(), RegisterRequest{Credentials: ClientCredentials{ClientID: "spa"}, Username: "newbie",
-		Contacts: map[string]string{ChannelEmail: "newbie@example.com", ChannelPhone: "+37120000000"}, Password: "pw123456"})
+	_, err := a.Register(context.Background(), RegisterRequest{
+		Credentials: ClientCredentials{ClientID: "spa"}, Username: "newbie",
+		Contacts: map[string]string{ChannelEmail: "newbie@example.com", ChannelPhone: "+37120000000"}, Password: "pw123456",
+	})
 	qt.Check(t, qt.IsTrue(errors.Is(err, ErrUserAlreadyExists)))
 
 	oe, ok := errors.AsType[*OAuthError](err)

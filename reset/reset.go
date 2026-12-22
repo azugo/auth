@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strings"
 	"time"
 
 	"azugo.io/auth/contract"
@@ -179,8 +180,8 @@ type Challenge struct {
 
 // Delivery sends an opened challenge to the user.
 type Delivery interface {
-	// Send hands the challenge over without waiting for it to arrive.
-	Send(ctx context.Context)
+	// Send hands the challenge over; the library calls it in the background after the request ended.
+	Send(ctx context.Context, origin contract.DeliveryOrigin) error
 }
 
 // Method is one way for a user to prove ownership of the account being reset.
@@ -210,8 +211,16 @@ func MethodInteraction(m Method) string {
 type Deliverer interface {
 	// Available reports whether the account has a destination for the channel.
 	Available(info contract.UserInfo) bool
-	// Deliver sends the secret opened for request.
-	Deliver(ctx context.Context, info contract.UserInfo, req *Request, secret string) error
+	// Deliver sends the secret in msg.
+	Deliver(ctx context.Context, msg Message) error
+}
+
+// Message is one reset or verification secret to deliver.
+type Message struct {
+	Info    contract.UserInfo
+	Request *Request
+	Secret  string
+	Origin  contract.DeliveryOrigin
 }
 
 // Link returns a method that delivers a single-use 256-bit token.
@@ -258,24 +267,26 @@ func (m *secretMethod) Begin(_ context.Context, req *Request, info contract.User
 		return Challenge{}, err
 	}
 
+	// The message is sent after the request ends, so it keeps no view of the request buffer.
 	sent := *req
+	sent.Identifier = strings.Clone(req.Identifier)
+	sent.ClientID = strings.Clone(req.ClientID)
+	sent.Method = strings.Clone(req.Method)
 
-	return Challenge{ID: hashSecret(req.ID, secret), Delivery: &secretDelivery{deliver: m.deliver, info: info, req: &sent, secret: secret}}, nil
+	return Challenge{ID: hashSecret(req.ID, secret), Delivery: &secretDelivery{deliver: m.deliver, msg: Message{Info: info, Request: &sent, Secret: secret}}}, nil
 }
 
 // secretDelivery hands a generated secret to its Deliverer.
 type secretDelivery struct {
 	deliver Deliverer
-	info    contract.UserInfo
-	req     *Request
-	secret  string
+	msg     Message
 }
 
-// Send delivers the secret in the background so the response does not wait for it.
-func (d *secretDelivery) Send(ctx context.Context) {
-	go func() {
-		_ = d.deliver.Deliver(context.WithoutCancel(ctx), d.info, d.req, d.secret)
-	}()
+func (d *secretDelivery) Send(ctx context.Context, origin contract.DeliveryOrigin) error {
+	msg := d.msg
+	msg.Origin = origin
+
+	return d.deliver.Deliver(ctx, msg)
 }
 
 func (m *secretMethod) Verify(_ context.Context, req *Request, _ contract.UserInfo, response map[string]any) (VerifyResult, error) {

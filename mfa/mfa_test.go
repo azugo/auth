@@ -17,12 +17,15 @@ type fakeMethod struct{ name string }
 func (fakeMethod) BeginEnroll(context.Context, string, contract.UserInfo) (EnrollmentData, error) {
 	return EnrollmentData{}, nil
 }
+
 func (fakeMethod) FinishEnroll(context.Context, string, []byte, map[string]any) ([]byte, error) {
 	return nil, nil
 }
+
 func (fakeMethod) BeginVerify(context.Context, string) (string, map[string]any, error) {
 	return "", nil, nil
 }
+
 func (fakeMethod) Verify(context.Context, string, string, map[string]any) (Verification, error) {
 	return Verification{Result: VerifyApproved}, nil
 }

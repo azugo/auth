@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
+	nethttp "net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
@@ -15,8 +16,6 @@ import (
 	"github.com/go-quicktest/qt"
 	"github.com/goccy/go-json"
 	"github.com/golang-jwt/jwt/v5"
-
-	nethttp "net/http"
 )
 
 // testIdP is a minimal OIDC server: discovery, JWKS and token endpoint.

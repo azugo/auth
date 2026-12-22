@@ -160,7 +160,7 @@ func (a *Auth) sendReset(ctx context.Context, delivery reset.Delivery, budget st
 	}
 
 	if delivery != nil {
-		delivery.Send(ctx)
+		a.deliver(ctx, delivery, "password reset")
 	}
 }
 
@@ -511,7 +511,8 @@ func (a *Auth) ResetPassword(ctx context.Context, in PasswordResetConfirmRequest
 		AMR:      mergeAMR([]string{amrPassword}, info.AMR),
 	}
 
-	return a.startSession(ctx, sess, cl, jkt, acrRequest{}, in.ReturnTo, in.BaseURL, in.MountPath)
+	// The reset link proves only the user.
+	return a.startSession(ctx, sess, cookieOnly(cl), false, jkt, acrRequest{}, in.ReturnTo, in.BaseURL, in.MountPath)
 }
 
 // PasswordResetDelivery carries a reset opened on the user's behalf, e.g. by an administrator.

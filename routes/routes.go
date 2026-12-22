@@ -10,6 +10,7 @@ import (
 	"azugo.io/auth/session"
 
 	"azugo.io/azugo"
+	azugomw "azugo.io/azugo/middleware"
 	"azugo.io/core/http"
 )
 
@@ -103,6 +104,7 @@ type APIKeyRoutes struct {
 type Handler struct {
 	OIDC     OIDCRoutes
 	External ExternalRoutes
+	Authn    AuthnRoutes
 	Session  SessionRoutes
 	Account  AccountRoutes
 	MFA      MFARoutes
@@ -169,6 +171,7 @@ type bindOptions struct {
 	revokeEndpoint     string
 	introspectEndpoint string
 	endSessionEndpoint string
+	trustedOrigins     []string
 }
 
 // OIDC explicitly forces Bind to mount only OIDC routes.
@@ -248,6 +251,14 @@ func (o logoutConfirmationOption) apply(b *bindOptions) {
 	b.logoutConfirmation = o.h
 }
 
+// TrustedOrigins are origins, "scheme://host[:port]", whose pages may call the session-cookie and
+// passwordless routes like same-origin ones, such as an SPA on a sibling subdomain.
+type TrustedOrigins []string
+
+func (o TrustedOrigins) apply(b *bindOptions) {
+	b.trustedOrigins = append(b.trustedOrigins, o...)
+}
+
 // EndSessionEndpoint overrides the end_session_endpoint URL reported by the discovery
 // document.
 type EndSessionEndpoint string
@@ -318,7 +329,9 @@ func New(a *auth.Auth, opts ...Option) *Handler {
 
 	h.logoutConfirmation = o.logoutConfirmation
 
-	crossOrigin := middleware.CrossOriginCookie()
+	// CSRF protection
+	cookieCSRF := middleware.CrossOriginCookie(o.trustedOrigins...)
+	loginCSRF := azugomw.CrossOriginProtection(azugomw.TrustedOrigins(o.trustedOrigins))
 
 	h.OIDC.Authorize = h.authorize
 	h.OIDC.AuthorizeCode = h.authorizeCode
@@ -328,6 +341,10 @@ func New(a *auth.Auth, opts ...Option) *Handler {
 	h.OIDC.Discovery = h.discovery
 	h.OIDC.UserInfo = h.userInfo
 	h.OIDC.Logout = h.logout
+
+	h.Authn.Begin = loginCSRF(h.authnBegin)
+	h.Authn.Finish = loginCSRF(h.authnFinish)
+	h.Authn.LinkFinish = h.authnLinkFinish
 
 	h.External.Login = h.externalLogin
 	h.External.Callback = h.externalCallback
@@ -348,35 +365,35 @@ func New(a *auth.Auth, opts ...Option) *Handler {
 	}
 
 	if a.MFA() != nil {
-		h.MFA.Verify = crossOrigin(h.mfaVerify)
-		h.MFA.Begin = crossOrigin(h.mfaBegin)
-		h.MFA.Resend = crossOrigin(h.mfaResend)
+		h.MFA.Verify = cookieCSRF(h.mfaVerify)
+		h.MFA.Begin = cookieCSRF(h.mfaBegin)
+		h.MFA.Resend = cookieCSRF(h.mfaResend)
 		h.MFA.Status = h.mfaStatus
 		h.MFA.Callback = h.mfaCallback
 		h.MFA.Methods = h.mfaMethods
-		h.MFA.Enroll = crossOrigin(h.mfaEnroll)
-		h.MFA.EnrollFinish = crossOrigin(h.mfaEnrollFinish)
+		h.MFA.Enroll = cookieCSRF(h.mfaEnroll)
+		h.MFA.EnrollFinish = cookieCSRF(h.mfaEnrollFinish)
 		h.MFA.EnrollRevoke = h.mfaEnrollRevoke
 		h.MFA.EnrollmentRevoke = h.mfaEnrollmentRevoke
 	}
 
 	if a.APIKeys() != nil {
 		h.APIKeys.List = h.listAPIKeys
-		h.APIKeys.Create = crossOrigin(h.createAPIKey)
+		h.APIKeys.Create = cookieCSRF(h.createAPIKey)
 		h.APIKeys.Revoke = h.revokeAPIKey
-		h.APIKeys.Rotate = crossOrigin(h.rotateAPIKey)
+		h.APIKeys.Rotate = cookieCSRF(h.rotateAPIKey)
 	}
 
 	h.Session.Get = h.getSession
 	h.Session.Delete = h.deleteSession
-	h.Session.Activity = crossOrigin(h.sessionActivity)
+	h.Session.Activity = cookieCSRF(h.sessionActivity)
 
 	if _, ok := a.Users().(auth.Registerer); ok {
 		h.Account.Register = h.register
 	}
 
 	if _, ok := a.Users().(auth.PasswordChanger); ok {
-		h.Account.ChangePassword = crossOrigin(h.changePassword)
+		h.Account.ChangePassword = cookieCSRF(h.changePassword)
 	}
 
 	if _, ok := a.Users().(auth.PasswordResetter); ok {
@@ -398,12 +415,12 @@ func New(a *auth.Auth, opts ...Option) *Handler {
 	if len(a.ContactChannels()) > 0 {
 		h.Account.VerifyContact = h.verifyContact
 		h.Account.Contacts = h.contacts
-		h.Account.AddContact = crossOrigin(h.addContact)
+		h.Account.AddContact = cookieCSRF(h.addContact)
 	}
 
 	if _, ok := a.Users().(auth.ContactManager); ok {
-		h.Account.PrimaryContact = crossOrigin(h.primaryContact)
-		h.Account.RemoveContact = crossOrigin(h.removeContact)
+		h.Account.PrimaryContact = cookieCSRF(h.primaryContact)
+		h.Account.RemoveContact = cookieCSRF(h.removeContact)
 	}
 
 	if _, ok := a.Sessions().(session.Lister); ok {
@@ -412,16 +429,16 @@ func New(a *auth.Auth, opts ...Option) *Handler {
 	}
 
 	if len(a.LoginSteps()) > 0 {
-		h.Session.ResolveStep = crossOrigin(h.resolveStep)
+		h.Session.ResolveStep = cookieCSRF(h.resolveStep)
 	}
 
 	if a.SessionSwitching() {
-		h.Session.Switch = crossOrigin(h.switchSession)
+		h.Session.Switch = cookieCSRF(h.switchSession)
 	}
 
 	if a.StepUpEnabled() {
-		h.Session.Reauth = crossOrigin(h.reauth)
-		h.Session.ReauthVerify = crossOrigin(h.reauthVerify)
+		h.Session.Reauth = cookieCSRF(h.reauth)
+		h.Session.ReauthVerify = cookieCSRF(h.reauthVerify)
 	}
 
 	return h
@@ -465,6 +482,10 @@ func Bind(r azugo.Router, prefix string, a *auth.Auth, opts ...Option) *Handler 
 	g.Get("/external/{provider}/login", h.External.Login)
 	g.Get("/external/{provider}/callback", h.External.Callback)
 	g.Get("/external/{provider}/logout/callback", h.External.LogoutCallback)
+
+	g.Post("/authn/{method}/begin", h.Authn.Begin)
+	g.Post("/authn/{method}/finish", h.Authn.Finish)
+	g.Get("/authn/{method}/finish", h.Authn.LinkFinish)
 
 	for _, group := range groups {
 		switch group {

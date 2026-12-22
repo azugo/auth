@@ -266,7 +266,7 @@ func TestDPoPPolicyRequiredWithholdsTokensOfUnboundSession(t *testing.T) {
 	a := newGrantsTestAuth(t, nil, nil, cl)
 
 	// A sign-in without a proof, as after registration or a password reset.
-	res, err := a.startSession(context.Background(), &session.Session{UserID: "u1", ClientID: "spa", Scope: "openid"}, cl, "", acrRequest{}, "", "", "")
+	res, err := a.startSession(context.Background(), &session.Session{UserID: "u1", ClientID: "spa", Scope: "openid"}, cl, true, "", acrRequest{}, "", "", "")
 	qt.Assert(t, qt.IsNil(err))
 	qt.Check(t, qt.Equals(res.AccessToken, ""))
 	qt.Assert(t, qt.IsNotNil(res.Cookie))

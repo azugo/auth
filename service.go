@@ -85,6 +85,8 @@ type LoginRequest struct {
 // RefreshRequest carries the presented refresh token and the request-derived values.
 type RefreshRequest struct {
 	Token string
+	// Credentials authenticate a confidential client, which gets tokens only with them.
+	Credentials ClientCredentials
 	// DPoP is the proof by the key the session is bound to, or binding an unbound session to it.
 	DPoP      *DPoPProof
 	ReturnTo  string
@@ -102,6 +104,25 @@ type LogoutRequest struct {
 // LogoutResult is returned by Logout.
 type LogoutResult struct {
 	ClearCookie *CookieDirective
+}
+
+// holdsCredential reports whether cl has a secret or key to prove, so an ambiguous configuration
+// that Confidential does not classify still fails closed.
+func holdsCredential(cl *client.Client) bool {
+	return cl.Confidential() || cl.SecretHash != "" || cl.PublicKey != ""
+}
+
+// cookieOnly answers a JSON-mode client that holds credentials like a cookie-mode one where the
+// client never proved them, so its tokens come only from an authenticated flow.
+func cookieOnly(cl *client.Client) *client.Client {
+	if !holdsCredential(cl) || cl.ResponseMode != client.ResponseModeJSON {
+		return cl
+	}
+
+	session := *cl
+	session.ResponseMode = client.ResponseModeCookie
+
+	return &session
 }
 
 // Login authenticates a password-grant request, creates an active session and returns the
@@ -174,7 +195,7 @@ func (a *Auth) Login(ctx context.Context, in LoginRequest) (LoginResult, error) 
 		AMR:      mergeAMR([]string{amrPassword}, info.AMR),
 	}
 
-	return a.startSession(ctx, sess, cl, jkt, parseACRRequest(in.ACRValues, in.Claims), in.ReturnTo, in.BaseURL, in.MountPath)
+	return a.startSession(ctx, sess, cl, true, jkt, parseACRRequest(in.ACRValues, in.Claims), in.ReturnTo, in.BaseURL, in.MountPath)
 }
 
 // Refresh performs the portal's silent re-authentication.
@@ -205,6 +226,17 @@ func (a *Auth) Refresh(ctx context.Context, in RefreshRequest) (LoginResult, err
 	cl, err := a.clients.GetClient(ctx, sess.ClientID)
 	if err != nil {
 		return LoginResult{}, NewOAuthErrorFrom(err)
+	}
+
+	// A client that holds credentials proves itself before its session yields tokens.
+	if holdsCredential(cl) && cl.ResponseMode == client.ResponseModeJSON {
+		if in.Credentials.ClientID != cl.ID {
+			return LoginResult{}, NewOAuthError(http.StatusUnauthorized, ErrCodeInvalidClient, "invalid client")
+		}
+
+		if _, err := a.AuthenticateClient(ctx, in.Credentials, in.BaseURL, in.MountPath); err != nil {
+			return LoginResult{}, err
+		}
 	}
 
 	// A bound session refreshes only with a proof by its key.

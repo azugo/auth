@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 	"time"
+	"unsafe"
 
 	"azugo.io/auth/contract"
 
@@ -98,8 +99,8 @@ func (r *recorder) Available(contract.UserInfo) bool {
 	return !r.unavailable
 }
 
-func (r *recorder) Deliver(_ context.Context, _ contract.UserInfo, _ *Request, secret string) error {
-	r.secrets <- secret
+func (r *recorder) Deliver(_ context.Context, msg Message) error {
+	r.secrets <- msg.Secret
 
 	return nil
 }
@@ -132,7 +133,7 @@ func TestLinkMethod(t *testing.T) {
 	// Nothing leaves before the delivery is sent.
 	qt.Check(t, qt.HasLen(rec.secrets, 0))
 
-	c.Delivery.Send(ctx)
+	qt.Assert(t, qt.IsNil(c.Delivery.Send(ctx, contract.DeliveryOrigin{})))
 
 	challenge := c.ID
 	secret := rec.secret(t)
@@ -162,6 +163,40 @@ func TestLinkMethod(t *testing.T) {
 	qt.Check(t, qt.HasLen(rec.secrets, 0))
 }
 
+// messageRecorder keeps the whole delivered message.
+type messageRecorder struct {
+	msg Message
+}
+
+func (r *messageRecorder) Available(contract.UserInfo) bool {
+	return true
+}
+
+func (r *messageRecorder) Deliver(_ context.Context, msg Message) error {
+	r.msg = msg
+
+	return nil
+}
+
+func TestLinkMessageDetachedFromRequestBuffer(t *testing.T) {
+	rec := &messageRecorder{}
+	ctx := context.Background()
+
+	// The request strings view a buffer the server reuses once the request ends.
+	buf := []byte("alice@example.com|spa|link")
+	req := &Request{ID: "r1", Identifier: unsafe.String(&buf[0], 17), ClientID: unsafe.String(&buf[18], 3), Method: unsafe.String(&buf[22], 4)}
+
+	c, err := Link(rec).Begin(ctx, req, contract.UserInfo{ID: "u1"})
+	qt.Assert(t, qt.IsNil(err))
+
+	copy(buf, "mallory@evil.example|xx")
+
+	qt.Assert(t, qt.IsNil(c.Delivery.Send(ctx, contract.DeliveryOrigin{})))
+	qt.Check(t, qt.Equals(rec.msg.Request.Identifier, "alice@example.com"))
+	qt.Check(t, qt.Equals(rec.msg.Request.ClientID, "spa"))
+	qt.Check(t, qt.Equals(rec.msg.Request.Method, "link"))
+}
+
 func TestCodeMethod(t *testing.T) {
 	rec := newRecorder()
 	m := Code(rec, 6)
@@ -173,7 +208,7 @@ func TestCodeMethod(t *testing.T) {
 	c, err := m.Begin(ctx, req, contract.UserInfo{ID: "u1"})
 	qt.Assert(t, qt.IsNil(err))
 
-	c.Delivery.Send(ctx)
+	qt.Assert(t, qt.IsNil(c.Delivery.Send(ctx, contract.DeliveryOrigin{})))
 
 	challenge := c.ID
 	code := rec.secret(t)

@@ -84,6 +84,11 @@ const (
 	RegistrationPolicySignIn       RegistrationPolicy = "sign_in"       // account created and signed in at once, like a password login
 )
 
+// AllowsRegistration reports whether p is a known policy that lets users self-register.
+func (p RegistrationPolicy) AllowsRegistration() bool {
+	return p == RegistrationPolicyRequireLogin || p == RegistrationPolicySignIn
+}
+
 // Client is the registered OAuth client metadata.
 type Client struct {
 	ID           string

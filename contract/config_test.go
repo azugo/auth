@@ -47,6 +47,19 @@ func TestBindSameSiteEnv(t *testing.T) {
 	qt.Check(t, qt.Equals(v.GetString("auth.same_site"), "lax"))
 }
 
+func TestBindPasswordlessEnv(t *testing.T) {
+	t.Setenv("AUTH_AUTHENTICATOR_STATE_TTL", "1h")
+	t.Setenv("AUTH_DELIVERY_SHUTDOWN_TIMEOUT", "30s")
+	t.Setenv("AUTH_THROTTLE_AUTHENTICATOR_SEND_MAX", "-1")
+
+	v := viper.New()
+	(&Configuration{}).Bind("auth", v)
+
+	qt.Check(t, qt.Equals(v.GetDuration("auth.authenticator_state_ttl"), time.Hour))
+	qt.Check(t, qt.Equals(v.GetDuration("auth.delivery_shutdown_timeout"), 30*time.Second))
+	qt.Check(t, qt.Equals(v.GetInt("auth.throttle.authenticator_send_max"), -1))
+}
+
 func TestValidate(t *testing.T) {
 	valid := &Configuration{
 		Secret:         "0123456789abcdef0123456789abcdef",

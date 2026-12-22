@@ -121,8 +121,8 @@ func (s *accountStubUsers) FindUser(_ context.Context, identifier string) (auth.
 func (s *accountStubUsers) Available(auth.UserInfo) bool { return true }
 
 // Deliver implements reset.Deliverer by handing the secret to the test.
-func (s *accountStubUsers) Deliver(_ context.Context, _ auth.UserInfo, _ *reset.Request, secret string) error {
-	s.delivered <- secret
+func (s *accountStubUsers) Deliver(_ context.Context, msg reset.Message) error {
+	s.delivered <- msg.Secret
 
 	return nil
 }

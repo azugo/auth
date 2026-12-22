@@ -79,7 +79,7 @@ func (a *Auth) Register(ctx context.Context, in RegisterRequest) (RegisterResult
 	}
 
 	// Check allowed registration policies
-	if cl.RegistrationPolicy != client.RegistrationPolicyRequireLogin && cl.RegistrationPolicy != client.RegistrationPolicySignIn {
+	if !cl.RegistrationPolicy.AllowsRegistration() {
 		return RegisterResult{}, NewOAuthError(http.StatusBadRequest, ErrCodeUnauthorizedClient, "client does not allow registration")
 	}
 
@@ -244,7 +244,7 @@ func (a *Auth) Register(ctx context.Context, in RegisterRequest) (RegisterResult
 		AMR:      mergeAMR([]string{amrPassword}, info.AMR),
 	}
 
-	login, err := a.startSession(ctx, sess, cl, jkt, acrRequest{}, in.ReturnTo, in.BaseURL, in.MountPath)
+	login, err := a.startSession(ctx, sess, cl, true, jkt, acrRequest{}, in.ReturnTo, in.BaseURL, in.MountPath)
 	if err != nil {
 		return RegisterResult{}, err
 	}

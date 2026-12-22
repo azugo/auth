@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"azugo.io/auth/apikey"
+	"azugo.io/auth/authn"
 	"azugo.io/auth/client"
 	"azugo.io/auth/code"
 	"azugo.io/auth/contact"
@@ -106,7 +107,7 @@ type Auth struct {
 	// nonces issues and checks the DPoP server nonces, keyed by a derivation of the secret.
 	nonces   dpop.Nonces
 	throttle throttle.Throttle
-	// extstart bounds how often one caller may start an external IdP round-trip
+	// extstart bounds how often one caller may start an external IdP or passwordless sign-in
 	extstart throttle.Throttle
 	// registrations bounds how many accounts one caller may register
 	registrations throttle.Throttle
@@ -114,7 +115,7 @@ type Auth struct {
 
 	providers      provider.Registry
 	providerClaims ClaimMapper               // app-wide external claim mapper (nil = driver default)
-	identities     provider.IdentityStore    // nil = app-managed linking via FindOrCreateUser only
+	identities     provider.IdentityStore    // nil = app-managed linking via ExternalUserProvider only
 	relink         provider.RelinkAuthorizer // nil = refuse moves
 	// State of external IdP redirects
 	extstate cache.Instance[externalState]
@@ -122,6 +123,13 @@ type Auth struct {
 	fedIDTokens cache.Instance[string]
 
 	apiKeys apikey.Store // nil = API keys disabled
+
+	authenticators authn.Registry
+	// authnstate holds the passwordless sign-ins in progress, keyed by flow ID
+	authnstate cache.Instance[authnState]
+	// authnsends bounds the sign-in messages sent to one address
+	authnsends throttle.Throttle
+	background *deliveryTask
 
 	mfaStore   mfa.Store // nil = MFA disabled
 	mfaMethods mfa.Registry
@@ -219,6 +227,11 @@ func IdentityStore(s provider.IdentityStore) Option {
 // authorizer's rules. Without it, conflicts are refused.
 func RelinkPolicy(p provider.RelinkAuthorizer) Option {
 	return func(a *Auth) { a.relink = p }
+}
+
+// AuthenticatorRegistry replaces the default registry over Configuration.Authenticators.
+func AuthenticatorRegistry(r authn.Registry) Option {
+	return func(a *Auth) { a.authenticators = r }
 }
 
 // MFAStore enables MFA. Without it no MFA endpoint is mounted, a client whose MFAPolicy is
@@ -436,6 +449,41 @@ func New(app *core.App, config *Configuration, users UserProvider, sessions sess
 	}
 
 	a.fedIDTokens = fedIDTokens
+
+	// Authenticators, configured or registered in code, prove claims that only an ExternalUserProvider can resolve.
+	if _, ok := users.(ExternalUserProvider); !ok && (a.authenticators != nil || len(config.Authenticators) > 0) {
+		return nil, errors.New("passwordless authenticators require a user provider implementing ExternalUserProvider")
+	}
+
+	if a.authenticators == nil {
+		a.authenticators = authn.NewConfigRegistry(config)
+	}
+
+	// Best-effort check for authenticator misconfiguration surfaces early
+	if p, ok := a.authenticators.(authn.Prewarmer); ok {
+		if err := p.Prewarm(context.Background()); err != nil {
+			a.Log(a.app.BackgroundContext()).Warn("failed to pre-warm passwordless authenticators", zap.Error(err))
+		}
+	}
+
+	authnstate, err := cache.Create[authnState](app.Cache(), "auth:authnstate", cache.SensitiveKeys())
+	if err != nil {
+		return nil, fmt.Errorf("failed to create authenticator state store: %w", err)
+	}
+
+	a.authnstate = authnstate
+
+	authnsends, err := throttle.NewLimit(app.Cache(), "auth:authnsend", config.Throttle.AuthenticatorSendMax, config.Throttle.Window)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create authenticator send throttle: %w", err)
+	}
+
+	a.authnsends = authnsends
+
+	a.background = newDeliveryTask(config.DeliveryShutdownTimeout)
+	if err := app.AddTask(a.background); err != nil {
+		return nil, fmt.Errorf("failed to start delivery task: %w", err)
+	}
 
 	pending, err := cache.Create[pendingState](app.Cache(), "auth:pending", cache.SensitiveKeys())
 	if err != nil {
@@ -783,6 +831,14 @@ func setDefaults(cfg *Configuration) {
 		cfg.ExternalStateTTL = 15 * time.Minute
 	}
 
+	if cfg.DeliveryShutdownTimeout == 0 {
+		cfg.DeliveryShutdownTimeout = 10 * time.Second
+	}
+
+	if cfg.AuthenticatorStateTTL == 0 {
+		cfg.AuthenticatorStateTTL = 15 * time.Minute
+	}
+
 	if cfg.PasswordResetTTL == 0 {
 		cfg.PasswordResetTTL = time.Hour
 	}
@@ -825,6 +881,10 @@ func setDefaults(cfg *Configuration) {
 
 	if cfg.Throttle.RegistrationMax == 0 {
 		cfg.Throttle.RegistrationMax = 20
+	}
+
+	if cfg.Throttle.AuthenticatorSendMax == 0 {
+		cfg.Throttle.AuthenticatorSendMax = 5
 	}
 
 	if cfg.Throttle.ContactDeliveryMax == 0 {

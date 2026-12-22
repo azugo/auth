@@ -166,6 +166,8 @@ type pendingState struct {
 	SwitchedBy string
 	// DPoPJKT is the proof key presented at login, binding the tokens issued once the steps resolve.
 	DPoPJKT string
+	// ClientProven is set when the login authenticated its client, so completing the steps may issue its tokens.
+	ClientProven bool
 }
 
 // mfaEnrollment is the driver state of an in-progress enrollment.
@@ -422,7 +424,7 @@ func evaluateGates[S LoginStep](ctx context.Context, a *Auth, sess *session.Sess
 
 // startSession resolves the login steps for a freshly authenticated sess, persists it and
 // returns the final credentials when active or a step token when pending.
-func (a *Auth) startSession(ctx context.Context, sess *session.Session, cl *client.Client, jkt string, req acrRequest, returnTo string, baseURL, mountPath string) (LoginResult, error) {
+func (a *Auth) startSession(ctx context.Context, sess *session.Session, cl *client.Client, clientProven bool, jkt string, req acrRequest, returnTo string, baseURL, mountPath string) (LoginResult, error) {
 	if cl.DPoPRequired() {
 		sess.DPoPJKT = jkt
 	}
@@ -461,6 +463,7 @@ func (a *Auth) startSession(ctx context.Context, sess *session.Session, cl *clie
 
 	st.TokenIDs = append(st.TokenIDs, jti)
 	st.DPoPJKT = jkt
+	st.ClientProven = clientProven
 
 	prompt, err := a.promptPending(ctx, sess, &info, cl, &st)
 	if err != nil {
@@ -809,7 +812,9 @@ func (a *Auth) resolveStepSession(ctx context.Context, claims *token.AccessClaim
 		return nil, NewOAuthErrorFrom(err)
 	}
 
-	sc := &stepContext{sess: sess, claims: claims, client: cl}
+	// Completing a step or switching proves only the user, so a client that holds credentials gets
+	// its tokens only when the login itself authenticated it.
+	sc := &stepContext{sess: sess, claims: claims, client: cookieOnly(cl)}
 
 	// A step token reaches an active session only through a switch waiting on its steps.
 	if sess.Status == session.StatusActive && claims.Type != token.TypeStepToken && slices.Contains(statuses, session.StatusActive) {
@@ -827,6 +832,10 @@ func (a *Auth) resolveStepSession(ctx context.Context, claims *token.AccessClaim
 
 	if !st.Initialized {
 		return nil, NewOAuthErrorFrom(token.ErrInvalidToken)
+	}
+
+	if st.ClientProven {
+		sc.client = cl
 	}
 
 	// An active session is pending only through a switch waiting on its steps.

@@ -53,6 +53,11 @@ type Configuration struct {
 	PendingTTL time.Duration `mapstructure:"pending_ttl"`
 	// ExternalStateTTL bounds one external IdP round-trip, from redirect to callback.
 	ExternalStateTTL time.Duration `mapstructure:"external_state_ttl"`
+	// AuthenticatorStateTTL bounds one passwordless sign-in, from begin to finish. Default 15m.
+	AuthenticatorStateTTL time.Duration `mapstructure:"authenticator_state_ttl"`
+	// DeliveryShutdownTimeout is how long app shutdown waits for mails and messages in flight.
+	// Default 10s.
+	DeliveryShutdownTimeout time.Duration `mapstructure:"delivery_shutdown_timeout"`
 	// PasswordResetTTL is the lifetime of a password-reset token. Default 1h.
 	PasswordResetTTL time.Duration `mapstructure:"password_reset_ttl"`
 	// ContactVerificationTTL is the lifetime of a contact verification request. Default 24h.
@@ -137,6 +142,9 @@ type ThrottleConfig struct {
 	// RegistrationMax caps how many accounts one caller may register per Window. Default 20;
 	// a negative value disables the cap.
 	RegistrationMax int `mapstructure:"registration_max"`
+	// AuthenticatorSendMax caps the sign-in messages, such as magic links, sent to one address
+	// per Window. Default 5; a negative value disables the cap.
+	AuthenticatorSendMax int `mapstructure:"authenticator_send_max"`
 	// ContactDeliveryMax caps the verification messages one account has sent to a contact
 	// address per Window. Default 5; a negative value disables the cap.
 	ContactDeliveryMax int `mapstructure:"contact_delivery_max"`
@@ -232,6 +240,8 @@ func (c *Configuration) Bind(prefix string, v *viper.Viper) {
 	v.SetDefault(prefix+".clock_skew", time.Minute)
 	v.SetDefault(prefix+".dpop_proof_window", time.Minute)
 	v.SetDefault(prefix+".dpop_nonce_window", time.Minute)
+	v.SetDefault(prefix+".authenticator_state_ttl", 15*time.Minute)
+	v.SetDefault(prefix+".delivery_shutdown_timeout", 10*time.Second)
 	v.SetDefault(prefix+".throttle.enabled", true)
 	v.SetDefault(prefix+".throttle.max_attempts", 5)
 	v.SetDefault(prefix+".throttle.window", 15*time.Minute)
@@ -242,6 +252,7 @@ func (c *Configuration) Bind(prefix string, v *viper.Viper) {
 	v.SetDefault(prefix+".throttle.registration_max", 20)
 	v.SetDefault(prefix+".throttle.contact_delivery_max", 5)
 	v.SetDefault(prefix+".throttle.contact_send_max", 10)
+	v.SetDefault(prefix+".throttle.authenticator_send_max", 5)
 	v.SetDefault(prefix+".password.min_length", 8)
 	v.SetDefault(prefix+".password.max_length", 128)
 
@@ -262,6 +273,8 @@ func (c *Configuration) Bind(prefix string, v *viper.Viper) {
 	_ = v.BindEnv(prefix+".clock_skew", "AUTH_CLOCK_SKEW")
 	_ = v.BindEnv(prefix+".dpop_proof_window", "AUTH_DPOP_PROOF_WINDOW")
 	_ = v.BindEnv(prefix+".dpop_nonce_window", "AUTH_DPOP_NONCE_WINDOW")
+	_ = v.BindEnv(prefix+".authenticator_state_ttl", "AUTH_AUTHENTICATOR_STATE_TTL")
+	_ = v.BindEnv(prefix+".delivery_shutdown_timeout", "AUTH_DELIVERY_SHUTDOWN_TIMEOUT")
 	_ = v.BindEnv(prefix+".base_url", "AUTH_BASE_URL")
 	_ = v.BindEnv(prefix+".issuer", "AUTH_ISSUER")
 	_ = v.BindEnv(prefix+".throttle.enabled", "AUTH_THROTTLE_ENABLED")
@@ -274,6 +287,7 @@ func (c *Configuration) Bind(prefix string, v *viper.Viper) {
 	_ = v.BindEnv(prefix+".throttle.registration_max", "AUTH_THROTTLE_REGISTRATION_MAX")
 	_ = v.BindEnv(prefix+".throttle.contact_delivery_max", "AUTH_THROTTLE_CONTACT_DELIVERY_MAX")
 	_ = v.BindEnv(prefix+".throttle.contact_send_max", "AUTH_THROTTLE_CONTACT_SEND_MAX")
+	_ = v.BindEnv(prefix+".throttle.authenticator_send_max", "AUTH_THROTTLE_AUTHENTICATOR_SEND_MAX")
 	_ = v.BindEnv(prefix+".password.min_length", "AUTH_PASSWORD_MIN_LENGTH")
 	_ = v.BindEnv(prefix+".password.max_length", "AUTH_PASSWORD_MAX_LENGTH")
 

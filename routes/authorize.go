@@ -85,12 +85,20 @@ func (h *Handler) authorize(ctx *azugo.Context) {
 		return
 	}
 
+	creds, err := h.clientCredentials(ctx)
+	if err != nil {
+		ctx.Error(err)
+
+		return
+	}
+
 	res, err := h.auth.Refresh(ctx, auth.RefreshRequest{
-		Token:     h.auth.ReadCookie(ctx, h.auth.Config().CookieName),
-		DPoP:      proof,
-		ReturnTo:  returnTo,
-		BaseURL:   ctx.BaseURL(),
-		MountPath: h.mountPrefix,
+		Token:       h.auth.ReadCookie(ctx, h.auth.Config().CookieName),
+		Credentials: creds,
+		DPoP:        proof,
+		ReturnTo:    returnTo,
+		BaseURL:     ctx.BaseURL(),
+		MountPath:   h.mountPrefix,
 	})
 	if err != nil {
 		ctx.Error(err)

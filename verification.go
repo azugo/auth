@@ -350,7 +350,7 @@ func (c *contactStep) open(ctx context.Context, info UserInfo, address, clientID
 	}
 
 	if challenge.Delivery != nil {
-		challenge.Delivery.Send(ctx)
+		a.deliver(ctx, challenge.Delivery, "contact verification")
 	}
 
 	return req, nil

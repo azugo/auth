@@ -51,8 +51,8 @@ func (mailer) Available(info auth.UserInfo) bool {
 	return info.ID != "bob"
 }
 
-func (m mailer) Deliver(_ context.Context, _ auth.UserInfo, req *reset.Request, secret string) error {
-	m <- delivery{requestID: strings.Clone(req.ID), secret: secret}
+func (m mailer) Deliver(_ context.Context, msg reset.Message) error {
+	m <- delivery{requestID: strings.Clone(msg.Request.ID), secret: msg.Secret}
 
 	return nil
 }

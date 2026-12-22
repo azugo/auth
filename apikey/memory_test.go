@@ -1,11 +1,12 @@
 package apikey
 
 import (
-	"azugo.io/auth/contract"
 	"context"
 	"testing"
 	"time"
 	"unsafe"
+
+	"azugo.io/auth/contract"
 
 	"azugo.io/core/paginator"
 	"github.com/go-quicktest/qt"
