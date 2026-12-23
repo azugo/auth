@@ -4,24 +4,24 @@ go 1.26.0
 
 require (
 	aidanwoods.dev/go-paseto v1.6.0
-	azugo.io/azugo v0.53.0
-	azugo.io/core v0.52.2
+	azugo.io/azugo v0.53.2
+	azugo.io/core v0.52.3
 	github.com/go-quicktest/qt v1.102.0
 	github.com/goccy/go-json v0.12.0
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/lafriks/otp v1.6.0
 	github.com/oklog/ulid/v2 v2.1.2
 	github.com/spf13/viper v1.21.0
-	github.com/valyala/fasthttp v1.83.0
+	github.com/valyala/fasthttp v1.84.0
 	go.uber.org/zap v1.28.0
 	golang.org/x/crypto v0.62.0
 )
 
 require (
 	aidanwoods.dev/go-result v0.3.1 // indirect
-	github.com/VictoriaMetrics/metrics v1.45.0 // indirect
+	github.com/VictoriaMetrics/metrics v1.45.1 // indirect
 	github.com/boombuler/barcode v1.1.0 // indirect
-	github.com/cenkalti/backoff/v7 v7.0.3 // indirect
+	github.com/cenkalti/backoff/v7 v7.1.0 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/dgraph-io/ristretto/v2 v2.4.2 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
@@ -33,10 +33,10 @@ require (
 	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
-	github.com/klauspost/compress v1.20.5 // indirect
+	github.com/klauspost/compress v1.21.0 // indirect
 	github.com/kr/pretty v0.3.1 // indirect
 	github.com/kr/text v0.2.0 // indirect
-	github.com/lafriks/http2 v0.6.1 // indirect
+	github.com/lafriks/http2 v0.7.0 // indirect
 	github.com/lafriks/pkcs8 v1.2.4 // indirect
 	github.com/leodido/go-urn v1.5.0 // indirect
 	github.com/mattn/go-colorable v0.1.16 // indirect
