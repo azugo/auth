@@ -59,10 +59,13 @@ type PasswordChangeRequest struct {
 	// RevokeAPIKeys revokes the account's API keys after a password change; by default they stay
 	// valid.
 	RevokeAPIKeys bool
-	ReturnTo      string
-	BaseURL       string
-	MountPath     string
-	IP            string
+	// RevokeCredentials removes the account's passwordless credentials, such as passkeys, and
+	// the other sessions they started; by default they stay enrolled.
+	RevokeCredentials bool
+	ReturnTo          string
+	BaseURL           string
+	MountPath         string
+	IP                string
 }
 
 // Register creates a new account through the Registerer under the client's
@@ -365,29 +368,50 @@ func (a *Auth) ChangePassword(ctx context.Context, in PasswordChangeRequest) (Lo
 			return LoginResult{}, NewOAuthErrorFrom(err)
 		}
 
+		var sessions []*session.Session
+
 		// The new password and the revocations it asks for are stored together.
 		if err := a.RunAudited(ctx, func(ctx context.Context) ([]event.Event, error) {
+			sessions = nil
+
 			if err := changer.SetPassword(ctx, sc.sess.UserID, in.NewPassword); err != nil {
 				return nil, err
 			}
 
-			changed := event.Event{Type: event.TypePasswordChanged, UserID: sc.sess.UserID, ClientID: sc.client.ID, IP: in.IP, Detail: map[string]any{"forced": true}}
+			events := []event.Event{{Type: event.TypePasswordChanged, UserID: sc.sess.UserID, ClientID: sc.client.ID, IP: in.IP, Detail: map[string]any{"forced": true}}}
 
-			if !in.RevokeAPIKeys || a.apiKeys == nil {
-				return []event.Event{changed}, nil
+			if in.RevokeAPIKeys && a.apiKeys != nil {
+				revoked, err := a.apiKeys.RevokeAll(ctx, sc.sess.UserID)
+				if err != nil {
+					return nil, err
+				}
+
+				events = append(events, apiKeyRevokedEvents(sc.sess.UserID, sc.client.ID, in.IP, revoked)...)
 			}
 
-			revoked, err := a.apiKeys.RevokeAll(ctx, sc.sess.UserID)
-			if err != nil {
-				return nil, err
+			if in.RevokeCredentials {
+				revoked, ended, err := a.purgeCredentials(ctx, sc.sess.UserID, sc.sess.ID)
+				if err != nil {
+					return nil, err
+				}
+
+				sessions = ended
+
+				for i := range revoked {
+					revoked[i].ClientID = sc.client.ID
+					revoked[i].IP = in.IP
+				}
+
+				events = append(events, revoked...)
 			}
 
-			return append([]event.Event{changed}, apiKeyRevokedEvents(sc.sess.UserID, sc.client.ID, in.IP, revoked)...), nil
+			return events, nil
 		}); err != nil {
 			return LoginResult{}, NewOAuthErrorFrom(err)
 		}
 
 		_ = a.UnlockLogin(ctx, sc.sess.UserID)
+		a.DropFederatedHints(ctx, sessions)
 
 		return a.advanceSession(ctx, sc, in.ReturnTo, in.BaseURL, in.MountPath)
 	}
@@ -430,18 +454,34 @@ func (a *Auth) ChangePassword(ctx context.Context, in PasswordChangeRequest) (Lo
 			}
 		}
 
-		changed := event.Event{Type: event.TypePasswordChanged, UserID: sc.sess.UserID, ClientID: sc.client.ID, IP: in.IP}
+		events := []event.Event{{Type: event.TypePasswordChanged, UserID: sc.sess.UserID, ClientID: sc.client.ID, IP: in.IP}}
 
-		if !in.RevokeAPIKeys || a.apiKeys == nil {
-			return []event.Event{changed}, nil
+		if in.RevokeAPIKeys && a.apiKeys != nil {
+			revoked, err := a.apiKeys.RevokeAll(ctx, sc.sess.UserID)
+			if err != nil {
+				return nil, err
+			}
+
+			events = append(events, apiKeyRevokedEvents(sc.sess.UserID, sc.client.ID, in.IP, revoked)...)
 		}
 
-		revoked, err := a.apiKeys.RevokeAll(ctx, sc.sess.UserID)
-		if err != nil {
-			return nil, err
+		if in.RevokeCredentials {
+			revoked, ended, err := a.purgeCredentials(ctx, sc.sess.UserID, sc.sess.ID)
+			if err != nil {
+				return nil, err
+			}
+
+			sessions = append(sessions, ended...)
+
+			for i := range revoked {
+				revoked[i].ClientID = sc.client.ID
+				revoked[i].IP = in.IP
+			}
+
+			events = append(events, revoked...)
 		}
 
-		return append([]event.Event{changed}, apiKeyRevokedEvents(sc.sess.UserID, sc.client.ID, in.IP, revoked)...), nil
+		return events, nil
 	})
 	if err != nil {
 		mapped := NewOAuthErrorFrom(err)

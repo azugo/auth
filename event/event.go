@@ -22,6 +22,8 @@ const (
 	TypeMFAFailure       = "mfa.failure"
 	TypeMFAEnrolled      = "mfa.enrolled"
 	TypeMFARevoked       = "mfa.revoked"
+	TypeAuthnEnrolled    = "authn.enrolled"
+	TypeAuthnRevoked     = "authn.revoked"
 	TypeUserRegistered   = "user.registered"
 	TypeUserDisabled     = "user.disabled"
 	TypeUserEnabled      = "user.enabled"

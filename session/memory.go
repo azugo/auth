@@ -34,6 +34,7 @@ func clone(s *Session) *Session {
 	c.MFAEnrollmentID = strings.Clone(s.MFAEnrollmentID)
 	c.AuthProvider = strings.Clone(s.AuthProvider)
 	c.Authenticator = strings.Clone(s.Authenticator)
+	c.CredentialID = strings.Clone(s.CredentialID)
 	c.ACR = strings.Clone(s.ACR)
 	c.AuthACR = strings.Clone(s.AuthACR)
 	c.DPoPJKT = strings.Clone(s.DPoPJKT)

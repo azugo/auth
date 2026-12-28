@@ -4,6 +4,8 @@ package portal
 import (
 	"azugo.io/auth"
 	"azugo.io/auth/apikey"
+	"azugo.io/auth/authn"
+	"azugo.io/auth/authn/passkey"
 	"azugo.io/auth/client"
 	"azugo.io/auth/mfa"
 	_ "azugo.io/auth/mfa/recovery" // registers the "recovery" (backup codes) MFA driver
@@ -45,7 +47,7 @@ func New(cmd *cobra.Command, version string) (*App, error) {
 		AllowNoPrompt:           true,
 		GrantTypes:              []string{client.GrantTypePassword},
 		Scopes:                  []string{"openid", "profile", "admin"},
-		AllowedAuthMethods:      []string{client.AuthMethodPassword},
+		AllowedAuthMethods:      []string{client.AuthMethodPassword, passkey.DriverName},
 		ResponseMode:            client.ResponseModeRedirect,
 		TokenEndpointAuthMethod: client.TokenEndpointAuthNone,
 		// MFA is prompted once a user has enrolled an authenticator app on /security; a pending
@@ -61,6 +63,18 @@ func New(cmd *cobra.Command, version string) (*App, error) {
 		})
 	}
 
+	if config.PasskeyRPID != "" {
+		config.Auth.Authenticators = append(config.Auth.Authenticators, auth.AuthenticatorConfig{
+			Name:   passkey.DriverName,
+			Driver: passkey.DriverName,
+			Config: map[string]string{
+				"rp_id":   config.PasskeyRPID,
+				"rp_name": "Auth Portal Example",
+				"origins": config.PasskeyOrigins,
+			},
+		})
+	}
+
 	au, err := auth.New(a.App, config.Auth,
 		NewDemoUsers(),
 		session.NewMemoryStore(),
@@ -68,6 +82,7 @@ func New(cmd *cobra.Command, version string) (*App, error) {
 		auth.CookieScopeToBasePath(),
 		auth.MFAStore(mfa.NewMemoryStore()),
 		auth.APIKeyStore(apikey.NewMemoryStore()),
+		auth.AuthenticatorStore(authn.NewMemoryStore()),
 		auth.LoginSteps(NewRules()),
 	)
 	if err != nil {

@@ -25,6 +25,7 @@ type accountInput struct {
 	NewPassword       string            `json:"new_password"`
 	KeepOtherSessions bool              `json:"keep_other_sessions"`
 	RevokeAPIKeys     bool              `json:"revoke_api_keys"`
+	RevokeCredentials bool              `json:"revoke_credentials"`
 	Identifier        string            `json:"identifier"`
 	Method            string            `json:"method"`
 	ResetToken        string            `json:"reset_token"`
@@ -124,6 +125,13 @@ func (h *Handler) readAccountInput(ctx *azugo.Context) (accountInput, auth.Clien
 	}
 
 	in.RevokeAPIKeys = revoke != nil && *revoke
+
+	credentials, err := ctx.Form.BoolOptional("revoke_credentials")
+	if err != nil {
+		return in, auth.ClientCredentials{}, err
+	}
+
+	in.RevokeCredentials = credentials != nil && *credentials
 
 	if v, err := ctx.Form.StringOptional("identifier"); err != nil {
 		return in, auth.ClientCredentials{}, err
@@ -276,6 +284,7 @@ func (h *Handler) changePassword(ctx *azugo.Context) {
 		NewPassword:       in.NewPassword,
 		KeepOtherSessions: in.KeepOtherSessions,
 		RevokeAPIKeys:     in.RevokeAPIKeys,
+		RevokeCredentials: in.RevokeCredentials,
 		ReturnTo:          in.ReturnTo,
 		BaseURL:           ctx.BaseURL(),
 		MountPath:         h.mountPrefix,
@@ -368,14 +377,15 @@ func (h *Handler) resetPassword(ctx *azugo.Context) {
 	}
 
 	res, err := h.auth.ResetPassword(ctx, auth.PasswordResetConfirmRequest{
-		Token:       in.resetToken(ctx),
-		Response:    in.Response,
-		NewPassword: in.NewPassword,
-		DPoP:        proof,
-		ReturnTo:    in.ReturnTo,
-		BaseURL:     ctx.BaseURL(),
-		MountPath:   h.mountPrefix,
-		IP:          ctx.IP().String(),
+		Token:             in.resetToken(ctx),
+		Response:          in.Response,
+		NewPassword:       in.NewPassword,
+		RevokeCredentials: in.RevokeCredentials,
+		DPoP:              proof,
+		ReturnTo:          in.ReturnTo,
+		BaseURL:           ctx.BaseURL(),
+		MountPath:         h.mountPrefix,
+		IP:                ctx.IP().String(),
 	})
 	if err != nil {
 		ctx.Error(err)
@@ -389,9 +399,10 @@ func (h *Handler) resetPassword(ctx *azugo.Context) {
 // securityResponse is the GET /account/security body; a section is left out when its backing
 // capability is not configured.
 type securityResponse struct {
-	Password   *bool              `json:"password,omitempty"`
-	MFA        []securityMFA      `json:"mfa,omitzero"`
-	Identities []identityResponse `json:"identities,omitzero"`
+	Password     *bool                `json:"password,omitempty"`
+	MFA          []securityMFA        `json:"mfa,omitzero"`
+	Identities   []identityResponse   `json:"identities,omitzero"`
+	Passwordless []credentialResponse `json:"passwordless,omitzero"`
 }
 
 // securityMFA is an MFA enrollment; only Method is set for a session that has not passed MFA.
@@ -426,6 +437,13 @@ func (h *Handler) security(ctx *azugo.Context) {
 		out.Identities = make([]identityResponse, len(sec.Identities))
 		for i, l := range sec.Identities {
 			out.Identities[i] = newIdentityResponse(l)
+		}
+	}
+
+	if sec.Passwordless != nil {
+		out.Passwordless = make([]credentialResponse, len(sec.Passwordless))
+		for i, c := range sec.Passwordless {
+			out.Passwordless[i] = credentialResponse(c)
 		}
 	}
 

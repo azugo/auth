@@ -19,23 +19,25 @@ import (
 )
 
 // Sensitive account actions the library asks a StepUpPolicy about.
-// ActionEnrollMFA, ActionRevokeMFA, the contact actions, ActionCreateAPIKey and ActionRotateAPIKey default to a second
+// ActionEnrollMFA, ActionRevokeMFA, ActionEnrollAuthenticator, the contact actions, ActionCreateAPIKey and ActionRotateAPIKey default to a second
 // factor within the last 5 minutes when the account had a factor before the session; otherwise,
 // except for ActionRevokeMFA, to any authentication within the last 5 minutes.
 const (
-	ActionAddContact     = "contact.add"
-	ActionRemoveContact  = "contact.remove"
-	ActionPrimaryContact = "contact.primary"
-	ActionChangePassword = "password.change"
-	ActionEnrollMFA      = "mfa.enroll"
-	ActionRevokeMFA      = "mfa.revoke"
-	ActionUnlinkIdentity = "identity.unlink"
-	ActionRevokeSession  = "session.revoke"
-	ActionUpdateProfile  = "profile.update"
-	ActionSwitchSession  = "session.switch"
-	ActionCreateAPIKey   = "apikey.create"
-	ActionRevokeAPIKey   = "apikey.revoke"
-	ActionRotateAPIKey   = "apikey.rotate"
+	ActionAddContact          = "contact.add"
+	ActionRemoveContact       = "contact.remove"
+	ActionPrimaryContact      = "contact.primary"
+	ActionChangePassword      = "password.change"
+	ActionEnrollMFA           = "mfa.enroll"
+	ActionRevokeMFA           = "mfa.revoke"
+	ActionUnlinkIdentity      = "identity.unlink"
+	ActionRevokeSession       = "session.revoke"
+	ActionUpdateProfile       = "profile.update"
+	ActionSwitchSession       = "session.switch"
+	ActionCreateAPIKey        = "apikey.create"
+	ActionRevokeAPIKey        = "apikey.revoke"
+	ActionRotateAPIKey        = "apikey.rotate"
+	ActionEnrollAuthenticator = "authn.enroll"
+	ActionRevokeAuthenticator = "authn.revoke"
 )
 
 // reauthPassword is the re-authentication method name of the password.
@@ -129,11 +131,11 @@ func (a *Auth) StepUpPolicy() StepUpPolicy {
 func (a *Auth) StepUpEnabled() bool {
 	_, contacts := a.users.(ContactManager)
 
-	return a.stepUp != nil || a.mfaStore != nil || len(a.contacts) > 0 || contacts || a.apiKeys != nil
+	return a.stepUp != nil || a.mfaStore != nil || len(a.contacts) > 0 || contacts || a.apiKeys != nil || a.authnStore != nil
 }
 
 // defaultStepUpActions are the actions the library guards when the policy leaves them.
-var defaultStepUpActions = []string{ActionEnrollMFA, ActionRevokeMFA, ActionAddContact, ActionRemoveContact, ActionPrimaryContact, ActionCreateAPIKey, ActionRotateAPIKey}
+var defaultStepUpActions = []string{ActionEnrollMFA, ActionRevokeMFA, ActionAddContact, ActionRemoveContact, ActionPrimaryContact, ActionCreateAPIKey, ActionRotateAPIKey, ActionEnrollAuthenticator}
 
 // stepUpNeeded resolves what action needs from sess, the app's policy else the library default
 // judged on the account's enrollments, and reports whether sessions latest authentication falls

@@ -6,6 +6,7 @@ import (
 
 	"azugo.io/auth"
 	"azugo.io/auth/apikey"
+	"azugo.io/auth/authn"
 	"azugo.io/auth/client"
 	"azugo.io/auth/event"
 	"azugo.io/auth/mfa"
@@ -34,6 +35,8 @@ const (
 	ActionRevokeSessions        Action = "sessions.revoke"
 	ActionListMFA               Action = "mfa.list"
 	ActionRevokeMFA             Action = "mfa.revoke"
+	ActionListAuthenticators    Action = "authn.list"
+	ActionRevokeAuthenticators  Action = "authn.revoke"
 	ActionListIdentities        Action = "identities.list"
 	ActionUnlinkIdentities      Action = "identities.unlink"
 	ActionListAPIKeys           Action = "apikeys.list"
@@ -198,6 +201,12 @@ func Bind(r azugo.Router, prefix string, adm *Admin, authz Authorizer, opts ...B
 		g.Delete("/users/{userID}/mfa/{method}/{enrollmentID}", Authorize(a, authz, ActionRevokeMFA)(adm.revokeMFAEnrollment))
 	}
 
+	if a.Authn() != nil {
+		g.Get("/users/{userID}/authn", Authorize(a, authz, ActionListAuthenticators)(adm.listCredentials))
+		g.Delete("/users/{userID}/authn", Authorize(a, authz, ActionRevokeAuthenticators)(adm.revokeAllCredentials))
+		g.Delete("/users/{userID}/authn/{method}/{credentialID}", Authorize(a, authz, ActionRevokeAuthenticators)(adm.revokeCredential))
+	}
+
 	if a.Identities() != nil {
 		g.Get("/users/{userID}/identities", Authorize(a, authz, ActionListIdentities)(adm.listIdentities))
 		g.Delete("/users/{userID}/identities", Authorize(a, authz, ActionUnlinkIdentities)(adm.unlinkIdentities))
@@ -238,6 +247,8 @@ func writeError(ctx *azugo.Context, err error) {
 		ctx.Error(auth.NewOAuthError(http.StatusNotFound, auth.ErrCodeInvalidRequest, "api key not found"))
 	case errors.Is(err, provider.ErrLinkNotFound):
 		ctx.Error(auth.NewOAuthError(http.StatusNotFound, auth.ErrCodeInvalidRequest, "identity link not found"))
+	case errors.Is(err, authn.ErrCredentialNotFound):
+		ctx.Error(auth.NewOAuthError(http.StatusNotFound, auth.ErrCodeInvalidRequest, "credential not found"))
 	case errors.Is(err, mfa.ErrNotEnrolled):
 		ctx.Error(auth.NewOAuthError(http.StatusNotFound, auth.ErrCodeInvalidRequest, "mfa enrollment not found"))
 	default:

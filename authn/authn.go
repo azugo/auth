@@ -19,6 +19,22 @@ var (
 	ErrVerificationFailed = errors.New("authenticator verification failed")
 )
 
+// CloneError is returned by Authenticator.Finish for a credential that appears to have been copied;
+// it matches ErrVerificationFailed.
+type CloneError struct {
+	UserID       string
+	CredentialID string
+}
+
+func (*CloneError) Error() string {
+	return "authenticator credential cloned"
+}
+
+// Is reports a clone as a failed verification.
+func (*CloneError) Is(target error) bool {
+	return target == ErrVerificationFailed
+}
+
 // Interaction hints surfaced to the caller for a method.
 const (
 	// InteractionLink delivers a link out of band that completes the sign-in when followed.
@@ -60,6 +76,8 @@ type Delivery interface {
 type Identity struct {
 	// UserID is the local user, set when the method resolved a stored credential.
 	UserID string
+	// CredentialID is the stored credential that signed in, when UserID is set.
+	CredentialID string
 	// Claims are the verified raw attributes mapped to a UserInfo when UserID is empty.
 	Claims map[string]any
 }
@@ -100,6 +118,7 @@ type Addresser interface {
 
 // Driver is implemented by an authenticator package and registered via Register.
 type Driver interface {
-	// Open creates an Authenticator from the configuration entry.
-	Open(cfg *contract.AuthenticatorConfig) (Authenticator, error)
+	// Open creates an Authenticator from the configuration entry over the shared credential
+	// store, nil when none is configured.
+	Open(store Store, cfg *contract.AuthenticatorConfig) (Authenticator, error)
 }

@@ -539,6 +539,21 @@ func TestPasswordlessRaceRefundsRegistration(t *testing.T) {
 	qt.Check(t, qt.ErrorIs(err, boom))
 }
 
+// ownRegistry is an application-written registry with one claim-based authenticator.
+type ownRegistry struct{}
+
+func (ownRegistry) Get(_ context.Context, name string) (authn.Authenticator, *contract.AuthenticatorConfig, error) {
+	if name != "own" {
+		return nil, nil, authn.ErrUnknownMethod
+	}
+
+	return maglink.New(make(linkMailer, 1)), &contract.AuthenticatorConfig{Name: "own"}, nil
+}
+
+func (ownRegistry) Names(context.Context) ([]string, error) {
+	return []string{"own"}, nil
+}
+
 func TestPasswordlessAuthenticatorsRequireExternalUserProvider(t *testing.T) {
 	plain := fakeUsers{users: map[string]UserInfo{}}
 
@@ -546,11 +561,19 @@ func TestPasswordlessAuthenticatorsRequireExternalUserProvider(t *testing.T) {
 	cfg.Authenticators = []contract.AuthenticatorConfig{{Name: "email", Driver: "maglink"}}
 
 	_, err := New(newApp(t), cfg, plain, session.NewMemoryStore(), client.NewMemoryRegistry(passwordlessClient()))
-	qt.Check(t, qt.ErrorMatches(err, ".*require a user provider implementing ExternalUserProvider"))
+	qt.Check(t, qt.ErrorMatches(err, ".*requires a user provider implementing ExternalUserProvider"))
 
 	// Authenticators registered in code are held to the same rule.
 	_, err = New(newApp(t), validConfig(), plain, session.NewMemoryStore(), client.NewMemoryRegistry(passwordlessClient()), AuthenticatorRegistry(authn.Authenticators(map[string]authn.Authenticator{"email": maglink.New(make(linkMailer, 1))})))
-	qt.Check(t, qt.ErrorMatches(err, ".*require a user provider implementing ExternalUserProvider"))
+	qt.Check(t, qt.ErrorMatches(err, ".*requires a user provider implementing ExternalUserProvider"))
+
+	// A registry of the application's own is listed and held to it as well.
+	_, err = New(newApp(t), validConfig(), plain, session.NewMemoryStore(), client.NewMemoryRegistry(passwordlessClient()), AuthenticatorRegistry(ownRegistry{}))
+	qt.Check(t, qt.ErrorMatches(err, `passwordless authenticator "own" requires a user provider implementing ExternalUserProvider`))
+
+	// One that signs in with enrolled credentials resolves no claims, so it needs none.
+	_, err = New(newApp(t), validConfig(), plain, session.NewMemoryStore(), client.NewMemoryRegistry(passwordlessClient()), AuthenticatorStore(authn.NewMemoryStore()), AuthenticatorRegistry(authn.Authenticators(map[string]authn.Authenticator{"key": &keyAuthenticator{}})))
+	qt.Check(t, qt.IsNil(err))
 }
 
 func TestPasswordlessChallenge(t *testing.T) {

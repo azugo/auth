@@ -10,6 +10,7 @@ import (
 	"example/portal/views"
 
 	"azugo.io/auth"
+	"azugo.io/auth/authn/passkey"
 
 	"azugo.io/azugo"
 	"azugo.io/templ"
@@ -69,7 +70,18 @@ func (r *router) renderSecurity(ctx *azugo.Context, enrollment *views.Enrollment
 	// Backup codes only make sense once a primary factor exists.
 	hasPrimary := slices.ContainsFunc(methods, func(m auth.MFAMethodInfo) bool { return m.Enrolled && !m.Backup })
 
-	templ.Render(ctx, views.Security(methods, hasPrimary, enrollment, errorMessage))
+	offered := r.passkeysOffered(ctx)
+
+	var passkeys []auth.PasswordlessCredential
+	if offered {
+		if passkeys, err = r.Auth().OwnPasswordlessCredentials(ctx, r.Auth().ReadSessionToken(ctx), passkey.DriverName); err != nil {
+			ctx.Error(err)
+
+			return
+		}
+	}
+
+	templ.Render(ctx, views.Security(methods, hasPrimary, enrollment, errorMessage, offered, passkeys, ctx.Flash.FieldErrorFor("passkey")))
 }
 
 // mfaEnroll begins enrolling the caller in {method} and hands what the user must save.

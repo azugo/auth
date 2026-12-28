@@ -15,6 +15,10 @@ type Configuration struct {
 	Auth *auth.Configuration `mapstructure:"auth"`
 	// PushCallbackSecret authenticates the push MFA webhook.
 	PushCallbackSecret string `mapstructure:"push_callback_secret"`
+	// PasskeyRPID is the domain passkeys are bound to; passkeys are off when empty.
+	PasskeyRPID string `mapstructure:"passkey_rp_id"`
+	// PasskeyOrigins are the comma-separated page origins passkeys are accepted from.
+	PasskeyOrigins string `mapstructure:"passkey_origins"`
 }
 
 // NewConfiguration creates the portal configuration.
@@ -31,6 +35,8 @@ func (c *Configuration) Bind(_ string, v *viper.Viper) {
 	c.Auth = config.Bind(c.Auth, "auth", v)
 
 	_ = v.BindEnv("push_callback_secret", "PUSH_CALLBACK_SECRET")
+	_ = v.BindEnv("passkey_rp_id", "PASSKEY_RP_ID")
+	_ = v.BindEnv("passkey_origins", "PASSKEY_ORIGINS")
 }
 
 // Validate validates the full configuration.

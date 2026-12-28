@@ -47,8 +47,10 @@ type Session struct {
 	AuthProvider string
 	// Authenticator is the passwordless authenticator that signed the user in ("" = none).
 	Authenticator string
-	ACR           string   // satisfied authentication context class (trust level)
-	AMR           []string // authentication methods references actually used, e.g. ["pwd","otp"]
+	// CredentialID is the enrolled credential of Authenticator that signed the user in ("" = none).
+	CredentialID string
+	ACR          string   // satisfied authentication context class (trust level)
+	AMR          []string // authentication methods references actually used, e.g. ["pwd","otp"]
 	// AuthTime is when the user last authenticated, at login or re-authentication.
 	AuthTime time.Time
 	// AuthMethods are the amr values of that last authentication.

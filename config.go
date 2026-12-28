@@ -10,6 +10,9 @@ type Configuration = contract.Configuration
 // ExternalProviderConfig configures one external IdP driver instance.
 type ExternalProviderConfig = contract.ExternalProviderConfig
 
+// AuthenticatorConfig configures one passwordless authenticator driver instance.
+type AuthenticatorConfig = contract.AuthenticatorConfig
+
 // MFAMethodConfig configures one MFA method driver instance.
 type MFAMethodConfig = contract.MFAMethodConfig
 

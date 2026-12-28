@@ -218,6 +218,10 @@ func NewOAuthErrorFrom(err error) error {
 		return newOAuthErrorWrapped(http.StatusNotFound, ErrCodeInvalidRequest, "unknown authenticator", err)
 	case errors.Is(err, authn.ErrInvalidHint):
 		return newOAuthErrorWrapped(http.StatusBadRequest, ErrCodeInvalidRequest, "invalid identifier", err)
+	case errors.Is(err, authn.ErrCredentialNotFound):
+		return newOAuthErrorWrapped(http.StatusNotFound, ErrCodeInvalidRequest, "credential not found", err)
+	case errors.Is(err, authn.ErrCredentialExists):
+		return newOAuthErrorWrapped(http.StatusConflict, ErrCodeInvalidRequest, "credential already enrolled", err)
 	case errors.Is(err, provider.ErrLinkNotFound):
 		return newOAuthErrorWrapped(http.StatusNotFound, ErrCodeInvalidRequest, "identity link not found", err)
 	case errors.Is(err, provider.ErrIdentityLinked):

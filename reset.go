@@ -47,11 +47,14 @@ type PasswordResetConfirmRequest struct {
 	// for an approved asynchronous method.
 	Response    map[string]any
 	NewPassword string
-	DPoP        *DPoPProof
-	ReturnTo    string
-	BaseURL     string
-	MountPath   string
-	IP          string
+	// RevokeCredentials removes the account's passwordless credentials, such as passkeys; by
+	// default they stay enrolled.
+	RevokeCredentials bool
+	DPoP              *DPoPProof
+	ReturnTo          string
+	BaseURL           string
+	MountPath         string
+	IP                string
 }
 
 // PasswordResetResult describes a reset in progress.
@@ -496,7 +499,24 @@ func (a *Auth) ResetPassword(ctx context.Context, in PasswordResetConfirmRequest
 			return nil, err
 		}
 
-		return []event.Event{{Type: event.TypePasswordReset, UserID: info.ID, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"method": req.Method}}}, nil
+		events := []event.Event{{Type: event.TypePasswordReset, UserID: info.ID, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"method": req.Method}}}
+
+		if in.RevokeCredentials {
+			// Their sessions are already revoked above.
+			revoked, _, err := a.purgeCredentials(ctx, info.ID, "")
+			if err != nil {
+				return nil, err
+			}
+
+			for i := range revoked {
+				revoked[i].ClientID = cl.ID
+				revoked[i].IP = in.IP
+			}
+
+			events = append(events, revoked...)
+		}
+
+		return events, nil
 	}); err != nil {
 		return LoginResult{}, NewOAuthErrorFrom(err)
 	}

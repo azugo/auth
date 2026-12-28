@@ -27,6 +27,9 @@ type AccountSecurity struct {
 	MFA []MFAEnrollment
 	// Identities lists the linked external identities when an identity store is configured.
 	Identities []*provider.IdentityLink
+	// Passwordless lists the enrolled passwordless credentials when a credential store is
+	// configured.
+	Passwordless []PasswordlessCredential
 }
 
 // AccountSecurity aggregates userID's credentials; it does not check that the account exists.
@@ -61,6 +64,15 @@ func (a *Auth) AccountSecurity(ctx context.Context, userID string) (AccountSecur
 		}
 
 		out.Identities = append(make([]*provider.IdentityLink, 0, len(links)), links...)
+	}
+
+	if a.authnStore != nil {
+		creds, err := a.PasswordlessCredentials(ctx, userID, "")
+		if err != nil {
+			return AccountSecurity{}, err
+		}
+
+		out.Passwordless = creds
 	}
 
 	return out, nil

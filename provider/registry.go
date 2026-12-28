@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -19,6 +20,13 @@ var ErrNotFound = errors.New("external provider not found")
 type Registry interface {
 	// Get returns the provider configured under name.
 	Get(ctx context.Context, name string) (Provider, *contract.ExternalProviderConfig, error)
+}
+
+// Lister is an optional Registry extension naming the configured providers, for the login
+// method discovery.
+type Lister interface {
+	// Names returns every configured provider name.
+	Names(ctx context.Context) ([]string, error)
 }
 
 // Prewarmer is an optional Registry extension that opens the currently-configured providers
@@ -116,6 +124,17 @@ func (r *configRegistry) open(name string, entry *contract.ExternalProviderConfi
 	r.opened[strings.Clone(name)] = &openedProvider{config: stored, provider: p}
 
 	return p, nil
+}
+
+// Names returns the configured provider names in configuration order.
+func (r *configRegistry) Names(context.Context) ([]string, error) {
+	names := make([]string, 0, len(r.config.Providers))
+
+	for i := range r.config.Providers {
+		names = append(names, cmp.Or(r.config.Providers[i].Name, r.config.Providers[i].Driver))
+	}
+
+	return names, nil
 }
 
 // Prewarm opens every currently-configured provider.

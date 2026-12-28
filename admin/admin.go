@@ -1,5 +1,5 @@
 // Package admin is the optional operator surface for managing other users' sessions, accounts,
-// MFA enrollments, linked identities, API keys and clients.
+// MFA enrollments, passwordless credentials, linked identities, API keys and clients.
 package admin
 
 import (
@@ -9,6 +9,7 @@ import (
 
 	"azugo.io/auth"
 	"azugo.io/auth/apikey"
+	"azugo.io/auth/authn"
 	"azugo.io/auth/client"
 	"azugo.io/auth/event"
 	"azugo.io/auth/mfa"
@@ -129,7 +130,7 @@ func (op *Operator) audited(ctx context.Context, fn func(ctx context.Context) ([
 // failureSentinels are the errors whose own message admin.failure records.
 var failureSentinels = []error{
 	ErrNotSupported, auth.ErrUserNotFound, session.ErrNotFound, client.ErrNotFound, apikey.ErrNotFound,
-	provider.ErrLinkNotFound, mfa.ErrNotEnrolled, reset.ErrUnavailable,
+	provider.ErrLinkNotFound, mfa.ErrNotEnrolled, authn.ErrCredentialNotFound, reset.ErrUnavailable,
 }
 
 // failed emits admin.failure for action on userID and returns err. The event records only

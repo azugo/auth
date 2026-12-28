@@ -201,10 +201,18 @@ func (adm *Admin) getSecurity(ctx *azugo.Context) {
 	}
 
 	out := struct {
-		Password   *bool           `json:"password,omitempty"`
-		MFA        []mfaEnrollment `json:"mfa,omitzero"`
-		Identities []identity      `json:"identities,omitzero"`
+		Password     *bool           `json:"password,omitempty"`
+		MFA          []mfaEnrollment `json:"mfa,omitzero"`
+		Identities   []identity      `json:"identities,omitzero"`
+		Passwordless []mfaEnrollment `json:"passwordless,omitzero"`
 	}{Password: sec.Password}
+
+	if sec.Passwordless != nil {
+		out.Passwordless = make([]mfaEnrollment, len(sec.Passwordless))
+		for i, c := range sec.Passwordless {
+			out.Passwordless[i] = mfaEnrollment(c)
+		}
+	}
 
 	if sec.MFA != nil {
 		out.MFA = make([]mfaEnrollment, len(sec.MFA))
@@ -390,6 +398,61 @@ func (adm *Admin) listMFA(ctx *azugo.Context) {
 	}
 
 	ctx.JSON(out)
+}
+
+// listCredentials implements GET /users/{userID}/authn.
+func (adm *Admin) listCredentials(ctx *azugo.Context) {
+	op, err := adm.operator(ctx)
+	if err != nil {
+		writeError(ctx, err)
+
+		return
+	}
+
+	creds, err := op.ListCredentials(ctx, ctx.Params.String("userID"))
+	if err != nil {
+		writeError(ctx, err)
+
+		return
+	}
+
+	out := make([]struct {
+		ID         string     `json:"id"`
+		Method     string     `json:"method"`
+		Label      string     `json:"label,omitempty"`
+		CreatedAt  time.Time  `json:"created_at"`
+		LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+	}, len(creds))
+
+	for i, c := range creds {
+		out[i].ID = c.ID
+		out[i].Method = c.Method
+		out[i].Label = c.Label
+		out[i].CreatedAt = c.CreatedAt
+		out[i].LastUsedAt = c.LastUsedAt
+	}
+
+	ctx.JSON(out)
+}
+
+// revokeAllCredentials implements DELETE /users/{userID}/authn.
+func (adm *Admin) revokeAllCredentials(ctx *azugo.Context) {
+	op, err := adm.operator(ctx)
+	if err == nil {
+		err = op.RevokeAllCredentials(ctx, ctx.Params.String("userID"))
+	}
+
+	writeNoContent(ctx, err)
+}
+
+// revokeCredential implements DELETE /users/{userID}/authn/{method}/{credentialID}.
+func (adm *Admin) revokeCredential(ctx *azugo.Context) {
+	op, err := adm.operator(ctx)
+	if err == nil {
+		err = op.RevokeCredential(ctx, ctx.Params.String("userID"), ctx.Params.String("method"), ctx.Params.String("credentialID"))
+	}
+
+	writeNoContent(ctx, err)
 }
 
 // revokeAllMFA implements DELETE /users/{userID}/mfa.

@@ -125,6 +125,9 @@ type Auth struct {
 	apiKeys apikey.Store // nil = API keys disabled
 
 	authenticators authn.Registry
+	authnStore     authn.Store // nil = no enrolled passwordless credentials
+	// authnenrolls holds the credential enrollments in progress, keyed by their state
+	authnenrolls cache.Instance[authnEnrollment]
 	// authnstate holds the passwordless sign-ins in progress, keyed by flow ID
 	authnstate cache.Instance[authnState]
 	// authnsends bounds the sign-in messages sent to one address
@@ -229,9 +232,16 @@ func RelinkPolicy(p provider.RelinkAuthorizer) Option {
 	return func(a *Auth) { a.relink = p }
 }
 
-// AuthenticatorRegistry replaces the default registry over Configuration.Authenticators.
+// AuthenticatorRegistry adds a registry consulted before the one over
+// Configuration.Authenticators, which stays available for the names r does not know.
 func AuthenticatorRegistry(r authn.Registry) Option {
 	return func(a *Auth) { a.authenticators = r }
+}
+
+// AuthenticatorStore enables passwordless credentials enrolled beforehand, such as passkeys.
+// Without it no credential endpoint is mounted and drivers open without a store.
+func AuthenticatorStore(s authn.Store) Option {
+	return func(a *Auth) { a.authnStore = s }
 }
 
 // MFAStore enables MFA. Without it no MFA endpoint is mounted, a client whose MFAPolicy is
@@ -450,13 +460,37 @@ func New(app *core.App, config *Configuration, users UserProvider, sessions sess
 
 	a.fedIDTokens = fedIDTokens
 
-	// Authenticators, configured or registered in code, prove claims that only an ExternalUserProvider can resolve.
-	if _, ok := users.(ExternalUserProvider); !ok && (a.authenticators != nil || len(config.Authenticators) > 0) {
-		return nil, errors.New("passwordless authenticators require a user provider implementing ExternalUserProvider")
-	}
+	configured := authn.NewConfigRegistry(config, a.authnStore)
 
 	if a.authenticators == nil {
-		a.authenticators = authn.NewConfigRegistry(config)
+		a.authenticators = configured
+	} else {
+		a.authenticators = authn.Registries(a.authenticators, configured)
+	}
+
+	// An authenticator without enrolled credentials proves claims that only an ExternalUserProvider can resolve.
+	if _, ok := users.(ExternalUserProvider); !ok {
+		names, err := a.authenticators.Names(context.Background())
+		if err != nil {
+			return nil, fmt.Errorf("failed to list passwordless authenticators: %w", err)
+		}
+
+		for _, name := range names {
+			// One that fails to open is of an unknown kind, so it is held to the rule too.
+			authenticator, _, _ := a.authenticators.Get(context.Background(), name)
+			if _, ok := authenticator.(authn.Enroller); !ok {
+				return nil, fmt.Errorf("passwordless authenticator %q requires a user provider implementing ExternalUserProvider", name)
+			}
+		}
+	}
+
+	if a.authnStore != nil {
+		authnenrolls, err := cache.Create[authnEnrollment](app.Cache(), "auth:authn:enroll", cache.SensitiveKeys())
+		if err != nil {
+			return nil, fmt.Errorf("failed to create credential enrollment store: %w", err)
+		}
+
+		a.authnenrolls = authnenrolls
 	}
 
 	// Best-effort check for authenticator misconfiguration surfaces early
@@ -650,6 +684,11 @@ func (a *Auth) Identities() provider.IdentityStore {
 	return a.identities
 }
 
+// Authn returns the configured passwordless credential store, or nil when none is configured.
+func (a *Auth) Authn() authn.Store {
+	return a.authnStore
+}
+
 // MFA returns the configured MFA enrollment store, or nil when MFA is disabled.
 func (a *Auth) MFA() mfa.Store {
 	return a.mfaStore
@@ -837,6 +876,10 @@ func setDefaults(cfg *Configuration) {
 
 	if cfg.AuthenticatorStateTTL == 0 {
 		cfg.AuthenticatorStateTTL = 15 * time.Minute
+	}
+
+	if cfg.AuthenticatorCredentialMax == 0 {
+		cfg.AuthenticatorCredentialMax = 20
 	}
 
 	if cfg.PasswordResetTTL == 0 {

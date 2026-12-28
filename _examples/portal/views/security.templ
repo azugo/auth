@@ -13,11 +13,55 @@ type Enrollment struct {
 	Required []string
 }
 
-templ Security(methods []auth.MFAMethodInfo, hasPrimary bool, enrollment *Enrollment, errorMessage string) {
+templ Security(methods []auth.MFAMethodInfo, hasPrimary bool, enrollment *Enrollment, errorMessage string, passkeysOffered bool, passkeys []auth.PasswordlessCredential, passkeyError string) {
 	@layout("Security") {
 		<p><a href="/">Back to home</a></p>
 		<h2>Password</h2>
 		<p><a href="/password?return_to=/security">Change password</a></p>
+		if passkeysOffered {
+			<h2>Passkeys</h2>
+			<p>A passkey signs you in with your device's fingerprint, face or PIN, without a password.</p>
+			if len(passkeys) > 0 {
+				<table>
+					<tr>
+						<th>Passkey</th>
+						<th>Last used</th>
+						<th></th>
+					</tr>
+					for _, p := range passkeys {
+						<tr>
+							<td>
+								<form method="post" action={ templ.SafeURL("/security/passkeys/" + p.ID + "/rename") }>
+									<input name="label" value={ p.Label } placeholder={ "Added " + p.CreatedAt.Format("2006-01-02 15:04") } aria-label="Passkey name"/>
+									<button type="submit">Rename</button>
+								</form>
+							</td>
+							<td>
+								if p.LastUsedAt != nil {
+									{ p.LastUsedAt.Format("2006-01-02 15:04") }
+								} else {
+									Never
+								}
+							</td>
+							<td>
+								<form method="post" action={ templ.SafeURL("/security/passkeys/" + p.ID + "/revoke") }>
+									<button type="submit">Remove</button>
+								</form>
+							</td>
+						</tr>
+					}
+				</table>
+			}
+			<form method="post" action="/security/passkeys" data-passkey="create" data-begin="/security/passkeys/begin">
+				<input type="hidden" name="state"/>
+				<input type="hidden" name="response"/>
+				<label for="passkey-label">Passkey name</label>
+				<input id="passkey-label" name="label" placeholder="Laptop"/>
+				<p class="error" role="alert" data-passkey-error>{ passkeyError }</p>
+				<button type="submit">Add a passkey</button>
+			</form>
+			@passkeyScript()
+		}
 		<h2>Two-factor authentication</h2>
 		if enrollment == nil {
 			@fieldError(errorMessage)

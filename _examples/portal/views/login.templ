@@ -1,6 +1,6 @@
 package views
 
-templ Login(username, errorMessage, returnTo string) {
+templ Login(username, errorMessage, returnTo string, passkeys bool, passkeyError string) {
 	@layout("Sign in") {
 		<form method="post" action="/login">
 			if returnTo != "" {
@@ -13,6 +13,18 @@ templ Login(username, errorMessage, returnTo string) {
 			@fieldError(errorMessage)
 			<button type="submit">Sign in</button>
 		</form>
+		if passkeys {
+			<form method="post" action="/login/passkey" data-passkey="get" data-begin="/login/passkey/begin">
+				if returnTo != "" {
+					<input type="hidden" name="return_to" value={ returnTo }/>
+				}
+				<input type="hidden" name="state"/>
+				<input type="hidden" name="response"/>
+				<p class="error" role="alert" data-passkey-error>{ passkeyError }</p>
+				<button type="submit">Sign in with a passkey</button>
+			</form>
+			@passkeyScript()
+		}
 		<p>Demo accounts: <code>admin / admin123</code>, <code>user / user123</code>, <code>guest / guest123</code> (must change its password on first sign-in)</p>
 	}
 }

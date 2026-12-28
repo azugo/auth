@@ -74,6 +74,14 @@ func (r *router) changePassword(ctx *azugo.Context) {
 		req.RevokeAPIKeys = *v
 	}
 
+	if v, err := ctx.Form.BoolOptional("revoke_credentials"); err != nil {
+		ctx.Error(err)
+
+		return
+	} else if v != nil {
+		req.RevokeCredentials = *v
+	}
+
 	if v, err := ctx.Form.StringOptional("confirm_password"); err != nil {
 		ctx.Error(err)
 

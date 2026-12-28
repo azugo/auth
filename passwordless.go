@@ -287,13 +287,25 @@ func (a *Auth) FinishPasswordless(ctx context.Context, in PasswordlessFinishRequ
 
 	identity, err := authenticator.Finish(ctx, flow, st.State, in.Response)
 	if err != nil {
-		if errors.Is(err, authn.ErrVerificationFailed) {
-			a.failThrottle(ctx, keys)
-		} else {
+		// A backend failure is not a failed sign-in.
+		if !errors.Is(err, authn.ErrVerificationFailed) {
 			a.refundThrottle(ctx, keys)
+
+			return PasswordlessFinishResult{}, newOAuthErrorWrapped(http.StatusInternalServerError, ErrCodeServerError, "internal error", err)
 		}
 
-		a.Emit(ctx, event.Event{Type: event.TypeLoginFailure, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"authenticator": st.Method}})
+		a.failThrottle(ctx, keys)
+
+		failure := event.Event{Type: event.TypeLoginFailure, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"authenticator": st.Method}}
+
+		var cloned *authn.CloneError
+		if errors.As(err, &cloned) {
+			failure.UserID = cloned.UserID
+			failure.Detail["credential_id"] = cloned.CredentialID
+			failure.Detail["reason"] = "credential cloned"
+		}
+
+		a.Emit(ctx, failure)
 
 		return PasswordlessFinishResult{}, NewOAuthError(http.StatusBadRequest, ErrCodeInvalidGrant, "authentication failed")
 	}
@@ -301,12 +313,31 @@ func (a *Auth) FinishPasswordless(ctx context.Context, in PasswordlessFinishRequ
 	info, err := a.resolvePasswordlessUser(ctx, authenticator, cfg, cl, in.IP, identity)
 	if err != nil {
 		a.refundThrottle(ctx, keys)
-		a.Emit(ctx, event.Event{Type: event.TypeLoginFailure, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"authenticator": st.Method}})
+		a.Emit(ctx, event.Event{Type: event.TypeLoginFailure, UserID: identity.UserID, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"authenticator": st.Method}})
+
+		// The account behind an enrolled credential is gone or disabled.
+		if identity.UserID != "" && errors.Is(err, contract.ErrUserNotFound) {
+			return PasswordlessFinishResult{}, NewOAuthError(http.StatusBadRequest, ErrCodeInvalidGrant, "authentication failed")
+		}
 
 		return PasswordlessFinishResult{}, err
 	}
 
 	a.refundThrottle(ctx, keys)
+
+	if identity.CredentialID != "" && a.authnStore != nil {
+		err := a.authnStore.Touch(ctx, st.Method, identity.CredentialID, time.Now())
+		// The credential was removed while it was being verified.
+		if errors.Is(err, authn.ErrCredentialNotFound) {
+			a.Emit(ctx, event.Event{Type: event.TypeLoginFailure, UserID: info.ID, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"authenticator": st.Method}})
+
+			return PasswordlessFinishResult{}, NewOAuthError(http.StatusBadRequest, ErrCodeInvalidGrant, "authentication failed")
+		}
+
+		if err != nil {
+			return PasswordlessFinishResult{}, NewOAuthErrorFrom(err)
+		}
+	}
 
 	amr := []string{st.Method}
 	if r, ok := authenticator.(authn.Referencer); ok {
@@ -318,6 +349,7 @@ func (a *Auth) FinishPasswordless(ctx context.Context, in PasswordlessFinishRequ
 		ClientID:      cl.ID,
 		Scope:         clientScope(cl, info.Scope),
 		Authenticator: st.Method,
+		CredentialID:  identity.CredentialID,
 		AMR:           mergeAMR(amr, info.AMR),
 	}
 
@@ -333,6 +365,23 @@ func (a *Auth) FinishPasswordless(ctx context.Context, in PasswordlessFinishRequ
 	res, err := a.startSession(ctx, sess, respond, false, jkt, st.ACR, st.ReturnTo, in.BaseURL, in.MountPath)
 	if err != nil {
 		return PasswordlessFinishResult{}, err
+	}
+
+	// A removal that listed the sessions before this one existed could not revoke it.
+	if identity.CredentialID != "" && a.authnStore != nil {
+		if _, err := a.authnStore.Get(ctx, st.Method, identity.CredentialID); err != nil {
+			if rerr := a.sessions.Revoke(ctx, sess.ID); rerr != nil && !errors.Is(rerr, session.ErrNotFound) {
+				return PasswordlessFinishResult{}, NewOAuthErrorFrom(rerr)
+			}
+
+			if !errors.Is(err, authn.ErrCredentialNotFound) {
+				return PasswordlessFinishResult{}, NewOAuthErrorFrom(err)
+			}
+
+			a.Emit(ctx, event.Event{Type: event.TypeLoginFailure, UserID: info.ID, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"authenticator": st.Method}})
+
+			return PasswordlessFinishResult{}, NewOAuthError(http.StatusBadRequest, ErrCodeInvalidGrant, "authentication failed")
+		}
 	}
 
 	a.Emit(ctx, event.Event{Type: event.TypeLoginSuccess, UserID: info.ID, ClientID: cl.ID, IP: in.IP, Detail: map[string]any{"authenticator": st.Method}})

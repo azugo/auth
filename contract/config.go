@@ -55,6 +55,8 @@ type Configuration struct {
 	ExternalStateTTL time.Duration `mapstructure:"external_state_ttl"`
 	// AuthenticatorStateTTL bounds one passwordless sign-in, from begin to finish. Default 15m.
 	AuthenticatorStateTTL time.Duration `mapstructure:"authenticator_state_ttl"`
+	// AuthenticatorCredentialMax caps the passwordless credentials one user may enroll. Default 20.
+	AuthenticatorCredentialMax int `mapstructure:"authenticator_credential_max" validate:"omitempty,min=1"`
 	// DeliveryShutdownTimeout is how long app shutdown waits for mails and messages in flight.
 	// Default 10s.
 	DeliveryShutdownTimeout time.Duration `mapstructure:"delivery_shutdown_timeout"`
@@ -241,6 +243,7 @@ func (c *Configuration) Bind(prefix string, v *viper.Viper) {
 	v.SetDefault(prefix+".dpop_proof_window", time.Minute)
 	v.SetDefault(prefix+".dpop_nonce_window", time.Minute)
 	v.SetDefault(prefix+".authenticator_state_ttl", 15*time.Minute)
+	v.SetDefault(prefix+".authenticator_credential_max", 20)
 	v.SetDefault(prefix+".delivery_shutdown_timeout", 10*time.Second)
 	v.SetDefault(prefix+".throttle.enabled", true)
 	v.SetDefault(prefix+".throttle.max_attempts", 5)
@@ -274,6 +277,7 @@ func (c *Configuration) Bind(prefix string, v *viper.Viper) {
 	_ = v.BindEnv(prefix+".dpop_proof_window", "AUTH_DPOP_PROOF_WINDOW")
 	_ = v.BindEnv(prefix+".dpop_nonce_window", "AUTH_DPOP_NONCE_WINDOW")
 	_ = v.BindEnv(prefix+".authenticator_state_ttl", "AUTH_AUTHENTICATOR_STATE_TTL")
+	_ = v.BindEnv(prefix+".authenticator_credential_max", "AUTH_AUTHENTICATOR_CREDENTIAL_MAX")
 	_ = v.BindEnv(prefix+".delivery_shutdown_timeout", "AUTH_DELIVERY_SHUTDOWN_TIMEOUT")
 	_ = v.BindEnv(prefix+".base_url", "AUTH_BASE_URL")
 	_ = v.BindEnv(prefix+".issuer", "AUTH_ISSUER")

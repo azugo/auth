@@ -51,7 +51,7 @@ type SessionRoutes struct {
 	// Switch is set only when a login step implements auth.Switcher.
 	Switch azugo.RequestHandler // POST /session/switch
 	// Reauth and ReauthVerify are set when any action may require step-up: a step-up policy, an MFA
-	// store, contact management or an API key store is configured.
+	// store, contact management, an API key store or a passwordless credential store is configured.
 	Reauth       azugo.RequestHandler // POST /session/reauth
 	ReauthVerify azugo.RequestHandler // POST /session/reauth/verify
 }
@@ -65,7 +65,7 @@ type AccountRoutes struct {
 	BeginPasswordReset   azugo.RequestHandler // POST /account/password/reset/begin (PasswordResetter)
 	PasswordResetStatus  azugo.RequestHandler // GET /account/password/reset/status (PasswordResetter)
 	ResetPassword        azugo.RequestHandler // POST /account/password/reset/confirm (PasswordResetter)
-	Security             azugo.RequestHandler // GET /account/security (PasswordHolder, MFA or identity store)
+	Security             azugo.RequestHandler // GET /account/security (PasswordHolder, MFA, identity or credential store)
 	Profile              azugo.RequestHandler // GET /account/profile (ProfileManager)
 	UpdateProfile        azugo.RequestHandler // PUT /account/profile (ProfileManager)
 	VerifyContact        azugo.RequestHandler // POST /account/contact/verify (ContactVerification)
@@ -146,6 +146,9 @@ const (
 	MFAGroup
 	// APIKeysGroup mounts the /apikeys routes.
 	APIKeysGroup
+	// AuthnGroup mounts the passwordless credential routes (/authn/{method}/enroll,
+	// /authn/credentials), distinct from the always-on passwordless sign-in.
+	AuthnGroup
 )
 
 func (g Group) apply(o *bindOptions) {
@@ -271,7 +274,7 @@ func (o EndSessionEndpoint) apply(b *bindOptions) {
 func hasAccountSecurity(a *auth.Auth) bool {
 	_, holder := a.Users().(auth.PasswordHolder)
 
-	return holder || a.MFA() != nil || a.Identities() != nil
+	return holder || a.MFA() != nil || a.Identities() != nil || a.Authn() != nil
 }
 
 // supportedGroups calculates supported groups to mount based on implemented stores.
@@ -297,6 +300,10 @@ func supportedGroups(a *auth.Auth) []Group {
 
 	if a.APIKeys() != nil {
 		groups = append(groups, APIKeysGroup)
+	}
+
+	if a.Authn() != nil {
+		groups = append(groups, AuthnGroup)
 	}
 
 	return groups
@@ -345,6 +352,18 @@ func New(a *auth.Auth, opts ...Option) *Handler {
 	h.Authn.Begin = loginCSRF(h.authnBegin)
 	h.Authn.Finish = loginCSRF(h.authnFinish)
 	h.Authn.LinkFinish = h.authnLinkFinish
+	h.Authn.Methods = h.loginMethods
+
+	if a.Authn() != nil {
+		h.Authn.Enroll = cookieCSRF(h.authnEnroll)
+		h.Authn.EnrollFinish = cookieCSRF(h.authnEnrollFinish)
+		h.Authn.Credentials = h.authnCredentials
+		h.Authn.RenameCredential = cookieCSRF(h.authnRenameCredential)
+
+		if _, ok := a.Sessions().(session.Lister); ok {
+			h.Authn.RevokeCredential = h.authnRevokeCredential
+		}
+	}
 
 	h.External.Login = h.externalLogin
 	h.External.Callback = h.externalCallback
@@ -486,6 +505,7 @@ func Bind(r azugo.Router, prefix string, a *auth.Auth, opts ...Option) *Handler 
 	g.Post("/authn/{method}/begin", h.Authn.Begin)
 	g.Post("/authn/{method}/finish", h.Authn.Finish)
 	g.Get("/authn/{method}/finish", h.Authn.LinkFinish)
+	g.Get("/methods", h.Authn.Methods)
 
 	for _, group := range groups {
 		switch group {
@@ -572,6 +592,19 @@ func Bind(r azugo.Router, prefix string, a *auth.Auth, opts ...Option) *Handler 
 			g.Delete("/mfa/enroll/{method}", h.MFA.EnrollRevoke)
 			g.Delete("/mfa/enroll/{method}/{id}", h.MFA.EnrollmentRevoke)
 			g.Post("/mfa/callback/{method}", h.MFA.Callback)
+		case AuthnGroup:
+			if h.Authn.Enroll == nil {
+				continue
+			}
+
+			g.Post("/authn/{method}/enroll", h.Authn.Enroll)
+			g.Post("/authn/{method}/enroll/finish", h.Authn.EnrollFinish)
+			g.Get("/authn/credentials", h.Authn.Credentials)
+			g.Patch("/authn/{method}/credentials/{id}", h.Authn.RenameCredential)
+
+			if h.Authn.RevokeCredential != nil {
+				g.Delete("/authn/{method}/credentials/{id}", h.Authn.RevokeCredential)
+			}
 		case APIKeysGroup:
 			if h.APIKeys.List == nil {
 				continue

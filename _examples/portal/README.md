@@ -44,6 +44,25 @@ curl -H "Authorization: Bearer <token>" http://localhost:8080/api/me
 
 Keys are kept in memory and are gone after a restart.
 
+## Passkeys
+
+The sign-in page offers "Sign in with a passkey" next to the password form, and signed-in
+users add, rename and remove passkeys on `/security`. Sign in with a demo account first, add
+a passkey, sign out and use the button: no username is asked, the passkey names its account.
+Adding a passkey needs a sign-in no older than five minutes, like creating an API key.
+Changing the password offers to remove every passkey as well.
+
+The pages use a small inline script (`views/passkey.templ`): it fetches the WebAuthn options
+from the portal (`/login/passkey/begin`, `/security/passkeys/begin`), asks the browser through
+`navigator.credentials` and submits the result as an ordinary form, so redirects and login
+steps work as for the password. `routes/passkey.go` calls the library's service tier.
+
+`PASSKEY_RP_ID` and `PASSKEY_ORIGINS` in `.env` are set for <http://localhost:8080>; change
+both when serving on another host or port. Browsers allow passkeys only on HTTPS or
+`localhost`, and without `PASSKEY_RP_ID` they are not offered. Passkeys are kept in memory and
+are gone after a restart, while the device still holds them: remove those in the browser or
+OS passkey manager.
+
 ## Two-factor authentication
 
 Signed-in users manage second factors on `/security`. TOTP shows a QR code for an

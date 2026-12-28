@@ -51,6 +51,8 @@ v4.local tokens.
   `ACRLevelConfig.AuthMethods` like a provider name, and its amr is recorded on the session.
   The email magic link is built in code with your mailer:
   `auth.AuthenticatorRegistry(authn.Authenticators(map[string]authn.Authenticator{"email": maglink.New(mailer)}))`.
+  Authenticators from the `authenticators` configuration stay available next to it; a name the
+  code registry knows wins.
   It sends a link to the address given, whether or not an account has it, so the response
   reveals nothing; your `maglink.Mailer` may skip addresses it does not serve. The verified
   address reaches `auth.ExternalUserProvider.FindExternalUser` as a verified email contact; an
@@ -60,7 +62,9 @@ v4.local tokens.
   when a concurrent sign-in created the account first; the library then finds it instead.
   Configured drivers (`authenticators` entries) resolve per request like external providers;
   `auth.New` opens them once to log a misconfiguration at startup, and refuses to start when
-  authenticators, configured or registered in code, have no `ExternalUserProvider`.
+  an authenticator that proves claims, configured or registered in code, has no
+  `ExternalUserProvider`. One that signs in with enrolled credentials (`authn.Enroller`, e.g.
+  a passkey) needs none.
   Begin and finish refuse POSTs from pages of another origin; an SPA on another origin (such
   as a sibling subdomain) is allowed with `routes.TrustedOrigins{"https://app.example.com"}`,
   which also admits it to the session-cookie routes (MFA, steps). For a cross-site origin set
@@ -90,9 +94,35 @@ v4.local tokens.
 * Contact management for a signed-in user: `GET /account/contacts`, `POST /account/contacts`
   (a new address joins the account only after its proof), and with an `auth.ContactManager` user
   provider `POST /account/contacts/primary` and `POST /account/contacts/remove`.
+* Passkeys and other enrolled credentials: `auth.AuthenticatorStore(store)` (an `authn.Store`)
+  lets a signed-in user enroll credentials and sign in with them. Import
+  `azugo.io/auth/authn/passkey` and add an `authenticators` entry with driver `passkey` and the
+  config keys `rp_id` (your domain), `origins` (comma-separated page origins), optional
+  `rp_name` and `user_verification` (`required` by default). `POST /authn/{method}/enroll`
+  answers `{"state", "data"}` with the WebAuthn creation options in `data.publicKey`;
+  `POST /authn/{method}/enroll/finish` (`state`, `label`, `response`) stores the credential.
+  Sign-in is the usual begin and finish with no `hint`: the passkey names its own account, so
+  nothing reveals whether an account exists. `GET /authn/credentials` (`?method=`) lists the
+  caller's credentials, `PATCH /authn/{method}/credentials/{id}` (`label`) renames one and
+  `DELETE` removes it together with the other sessions it started; it needs a session store
+  that can list (`session.Lister`) and is not mounted without one. A user may hold up to
+  `AUTH_AUTHENTICATOR_CREDENTIAL_MAX` credentials, and a credential ID belongs to one account.
+  Enrolling asks for step-up as `authn.enroll` (by default like enrolling MFA), removing as
+  `authn.revoke`. A password change or reset leaves enrolled credentials in place; send
+  `revoke_credentials` with it (`RevokeCredentials` on the request) to remove them all, e.g.
+  when the account may have been taken over; on a session store that cannot list, the
+  credentials go but their sessions stay. A passkey sign-in records the method name as its amr; with
+  `user_verification` `required` the device checked a PIN or biometric, so the name can be
+  listed in `ACRLevelConfig.MFASatisfiedByAMR`. These routes are the `routes.AuthnGroup`.
+* `GET /methods?client_id=...`: the sign-in methods the client permits right now, for a login
+  page that renders its own buttons: `{"password": true, "providers": [...],
+  "authenticators": [...]}`, each entry with `name`, `type`, `display.label` / `display.icon`
+  (the `label` and `icon` config keys of the entry, the name by default), the absolute
+  `start_url` or `begin_url` and, for an authenticator, its `interaction` (`link`, `challenge`
+  or `webauthn`). `a.LoginMethods(ctx, clientID)` is the same in code.
 * `GET /account/security`: the signed-in user's credentials in one call - whether a password is
-  set (`auth.PasswordHolder` user provider), MFA enrollments and linked identities, each section
-  present only when configured. Until the session has passed MFA, enrollments show only their
+  set (`auth.PasswordHolder` user provider), MFA enrollments, linked identities and passwordless
+  credentials, each section present only when configured. Until the session has passed MFA, enrollments show only their
   method (`a.OwnAccountSecurity(ctx, tok)` is the same in code).
 * Step-up for sensitive actions, decided by the app (`auth.StepUp(policy)`): per action a maximum
   login age, minimum ACR and/or required methods (e.g. only a second factor, only the password,
@@ -153,7 +183,10 @@ issuer identifier (`aud`).
   a plain sink only gets their events once it commits. `event.NewBuffered(batchSink)` adds batching and retry for
   sink outages.
 * `azugo.io/auth/admin` - optional operator surface for other users' accounts, sessions, MFA
-  enrollments, linked identities, API keys and (read-only) clients. `admin.New(a)` builds it;
+  enrollments, passwordless credentials (`GET` / `DELETE /users/{id}/authn`,
+  `DELETE /users/{id}/authn/{method}/{credentialID}`, actions `authn.list` and `authn.revoke`;
+  a removed credential takes the sessions it started with it), linked identities, API keys and
+  (read-only) clients. `admin.New(a)` builds it;
   `adm.As(admin.Actor{ID, IP})` returns an `Operator` whose changes emit audit events with
   `Detail["actor"]`, and whose failed changes emit `admin.failure` (`action`, `error`); pass
   `admin.AuditReads()` to `admin.New` to also emit `admin.read` for every read of another user's
@@ -237,6 +270,8 @@ See `_examples/portal` for a complete server-side-rendered app wiring all of the
   to callback. Default `15m`.
 * `AUTH_AUTHENTICATOR_STATE_TTL` - Time a user has to complete a passwordless sign-in, e.g. to
   follow a mailed link. Default `15m`.
+* `AUTH_AUTHENTICATOR_CREDENTIAL_MAX` - Passwordless credentials, such as passkeys, one user may
+  enroll. Default `20`.
 * `AUTH_DELIVERY_SHUTDOWN_TIMEOUT` - How long app shutdown waits for sign-in links, reset and
   verification messages still being sent before cancelling them. Default `10s`.
 * `AUTH_PASSWORD_RESET_TTL` - Lifetime of a password-reset token. Default `1h`.

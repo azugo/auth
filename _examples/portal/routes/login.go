@@ -26,7 +26,7 @@ func (r *router) loginForm(ctx *azugo.Context) {
 
 	_, _ = ctx.Flash.Get("username", &username)
 
-	templ.Render(ctx, views.Login(username, ctx.Flash.FieldErrorFor("password"), returnTo))
+	templ.Render(ctx, views.Login(username, ctx.Flash.FieldErrorFor("password"), returnTo, r.passkeysOffered(ctx), ctx.Flash.FieldErrorFor("passkey")))
 }
 
 // login handles the sign-in form by calling the transport-free service tier directly.

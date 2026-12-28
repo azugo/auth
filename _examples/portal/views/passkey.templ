@@ -1,0 +1,40 @@
+package views
+
+// passkeyScript runs the WebAuthn ceremony for forms marked data-passkey ("get" or "create"): it
+// fetches the options from data-begin, asks the browser and submits the form with the result.
+templ passkeyScript() {
+	<script>
+		for (const form of document.querySelectorAll("form[data-passkey]")) {
+			form.addEventListener("submit", async (event) => {
+				event.preventDefault();
+				const error = form.querySelector("[data-passkey-error]");
+				error.textContent = "";
+				try {
+					if (!window.PublicKeyCredential || !PublicKeyCredential.parseCreationOptionsFromJSON) {
+						throw new Error("This browser does not support passkeys.");
+					}
+					const res = await fetch(form.dataset.begin, {
+						method: "POST",
+						headers: { Accept: "application/json" },
+						body: new URLSearchParams({ return_to: form.elements.return_to ? form.elements.return_to.value : "" }),
+					});
+					if (res.redirected) {
+						throw new Error("Your sign-in has expired. Reload the page and sign in again.");
+					}
+					const body = await res.json();
+					if (!res.ok) {
+						throw new Error(body.error_description || "Could not start the passkey request.");
+					}
+					const credential = form.dataset.passkey === "create"
+						? await navigator.credentials.create({ publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(body.public_key) })
+						: await navigator.credentials.get({ publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(body.public_key) });
+					form.elements.state.value = body.state;
+					form.elements.response.value = JSON.stringify(credential.toJSON());
+					form.submit();
+				} catch (e) {
+					error.textContent = e.name === "NotAllowedError" ? "The passkey request was cancelled." : e.message;
+				}
+			});
+		}
+	</script>
+}
