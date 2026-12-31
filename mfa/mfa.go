@@ -18,6 +18,8 @@ import (
 var (
 	// ErrUnknownMethod is returned when no configured or registered method matches the name.
 	ErrUnknownMethod = errors.New("unknown mfa method")
+	// ErrNotConfigured is returned by Driver.Open when the entry lacks required configuration.
+	ErrNotConfigured = errors.New("mfa method not configured")
 	// ErrNotEnrolled is returned when the user has no matching enrollment.
 	ErrNotEnrolled = errors.New("mfa method not enrolled")
 	// ErrInvalidResponse is returned by Method.FinishEnroll for a wrong code or malformed
@@ -98,11 +100,13 @@ type Verification struct {
 	Result VerifyResult
 	// EnrollmentID names the enrollment that satisfied the factor, when the method knows it.
 	EnrollmentID string
+	// Reason explains a denial in the audit event, e.g. "credential cloned".
+	Reason string
 }
 
 // Interaction hints surfaced to the client for the selected method.
 const (
-	InteractionCode = "code" // submit a code / assertion via POST /mfa/verify
+	InteractionCode = "code" // submit a code via POST /mfa/verify
 	InteractionPoll = "poll" // wait for out-of-band approval via GET /mfa/status
 )
 
@@ -121,10 +125,11 @@ type Method interface {
 	// FinishEnroll verifies the enrollment response against state and returns the secret the
 	// library stores; a wrong response returns ErrInvalidResponse.
 	FinishEnroll(ctx context.Context, userID string, state []byte, response map[string]any) ([]byte, error)
-	// BeginVerify starts a challenge across the user's enrollments. challengeID is the opaque
+	// BeginVerify starts a challenge across the user's enrollments made before enrolledBefore, or
+	// all when it is zero; an answer by a later one is refused. challengeID is the opaque
 	// server-side handle; data is surfaced to the client. Both are empty for self-contained
 	// methods (TOTP).
-	BeginVerify(ctx context.Context, userID string) (challengeID string, data map[string]any, err error)
+	BeginVerify(ctx context.Context, userID string, enrolledBefore time.Time) (challengeID string, data map[string]any, err error)
 	// Verify evaluates response against challengeID and the user's enrollments. response is nil
 	// when polling an async method.
 	Verify(ctx context.Context, userID, challengeID string, response map[string]any) (Verification, error)
@@ -148,6 +153,18 @@ type AsyncMethod interface {
 	Async() bool
 }
 
+// Interactor is an optional Method extension declaring an interaction of its own, e.g. "webauthn";
+// the response is submitted via POST /mfa/verify.
+type Interactor interface {
+	Interaction() string
+}
+
+// SilentMethod is an optional Method extension for factors whose challenge sends the user nothing,
+// so opening one again is not limited.
+type SilentMethod interface {
+	Silent() bool
+}
+
 // CallbackHandler is an optional Method extension for vendors that deliver approval via an
 // inbound webhook, dispatched from POST /mfa/callback/{method}. That route is unauthenticated
 // and not rate limited.
@@ -163,7 +180,8 @@ type AMRProvider interface {
 
 // Driver is implemented by each MFA method package and registered via Register.
 type Driver interface {
-	// Open creates a Method over the shared store from the configuration entry.
+	// Open creates a Method over the shared store from the configuration entry, or returns an error
+	// matching ErrNotConfigured when the driver cannot work without one.
 	Open(store Store, cfg *contract.MFAMethodConfig) (Method, error)
 }
 
@@ -237,8 +255,19 @@ func MethodBackup(m Method) bool {
 	return ok && b.Backup()
 }
 
+// MethodSilent reports whether m's challenge sends the user nothing.
+func MethodSilent(m Method) bool {
+	s, ok := m.(SilentMethod)
+
+	return ok && s.Silent()
+}
+
 // MethodInteraction returns the client interaction hint for m.
 func MethodInteraction(m Method) string {
+	if i, ok := m.(Interactor); ok {
+		return i.Interaction()
+	}
+
 	if a, ok := m.(AsyncMethod); ok && a.Async() {
 		return InteractionPoll
 	}

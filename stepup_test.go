@@ -2,14 +2,19 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"azugo.io/auth/authn"
+	"azugo.io/auth/authn/passkey"
 	"azugo.io/auth/client"
 	"azugo.io/auth/contract"
+	"azugo.io/auth/event"
 	"azugo.io/auth/internal/mfatest"
+	"azugo.io/auth/internal/passkeytest"
 	"azugo.io/auth/mfa"
 	"azugo.io/auth/mfa/recovery"
 	"azugo.io/auth/mfa/totp"
@@ -784,4 +789,509 @@ func TestRequireCredentialStepUp(t *testing.T) {
 
 	qt.Check(t, qt.ErrorAs(a.RequireCredentialStepUp(ctx, res.AccessToken, "custom.action"), new(*OAuthError)))
 	qt.Check(t, qt.IsNil(a.RequireCredentialStepUp(ctx, res.AccessToken, "other.action")))
+}
+
+// newPasskeyReauthAuth builds an auth with the passkey driver whose account.delete needs req.
+func newPasskeyReauthAuth(t *testing.T, req StepUpRequirement, levels []contract.ACRLevelConfig) (*Auth, *[]event.Event) {
+	t.Helper()
+
+	cfg := validConfig()
+	cfg.ACRLevels = levels
+	cfg.Authenticators = []AuthenticatorConfig{{Name: "passkey", Driver: passkey.DriverName, Config: map[string]string{"rp_id": passkeytest.RPID, "origins": passkeytest.Origin}}}
+
+	a, _, events := newCredentialTestAuth(t, cfg, StepUp(requireFor("account.delete", req)))
+
+	cl, err := a.Clients().GetClient(context.Background(), "spa")
+	qt.Assert(t, qt.IsNil(err))
+
+	cl.AllowedAuthMethods = append(cl.AllowedAuthMethods, "passkey")
+
+	registry, _ := a.Clients().(*client.MemoryRegistry)
+	registry.Add(cl)
+
+	return a, events
+}
+
+// enrollPasskey enrolls d for the caller behind tok.
+func enrollPasskey(t *testing.T, a *Auth, tok string, d *passkeytest.Device) {
+	t.Helper()
+
+	begin, err := a.BeginPasswordlessEnroll(context.Background(), PasswordlessEnrollRequest{Token: tok, Method: "passkey"})
+	qt.Assert(t, qt.IsNil(err))
+
+	_, err = a.FinishPasswordlessEnroll(context.Background(), PasswordlessEnrollRequest{
+		Token: tok, Method: "passkey", State: begin.State, Response: d.Create(t, begin.Data, passkeytest.Origin),
+	})
+	qt.Assert(t, qt.IsNil(err))
+}
+
+func TestReauthWithPasskey(t *testing.T) {
+	ctx := context.Background()
+	a, events := newPasskeyReauthAuth(t, StepUpRequirement{MFA: true, ACR: "high", MaxAge: 5 * time.Minute}, []contract.ACRLevelConfig{
+		{Value: "low", Level: 1},
+		{Value: "high", Level: 2, AuthMethods: []string{"passkey"}, RequireMFA: true, MFASatisfiedByAMR: []string{"passkey"}},
+	})
+	d := passkeytest.NewDevice(t)
+
+	first := loginAs(t, a, alice("")).AccessToken
+	enrollPasskey(t, a, first, d)
+
+	// A passkey enrolled through the session itself cannot re-authenticate it.
+	_, err := a.BeginReauth(ctx, ReauthRequest{Token: first, Action: "account.delete"})
+	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeUnmetAuthenticationRequirements))
+
+	tok := loginAs(t, a, alice("")).AccessToken
+
+	res, err := a.BeginReauth(ctx, ReauthRequest{Token: tok, Action: "account.delete"})
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.DeepEquals(res.Available, []string{"passkey"}))
+	qt.Check(t, qt.Equals(res.Interaction, passkey.Interaction))
+
+	// The browser is offered the account's own passkeys only.
+	publicKey, _ := res.Data["publicKey"].(map[string]any)
+	allowed, _ := publicKey["allowCredentials"].([]any)
+	qt.Check(t, qt.HasLen(allowed, 1))
+
+	// An empty request does not spend the challenge.
+	err = a.VerifyReauth(ctx, ReauthVerifyRequest{Token: tok})
+	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeInvalidRequest))
+
+	response := d.Get(t, res.Data, passkeytest.Origin)
+	qt.Assert(t, qt.IsNil(a.VerifyReauth(ctx, ReauthVerifyRequest{Token: tok, Response: response})))
+
+	_, err = a.RequireStepUp(ctx, tok, "account.delete")
+	qt.Check(t, qt.IsNil(err))
+
+	_, sess, err := a.IntrospectToken(ctx, tok)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.DeepEquals(sess.AuthMethods, []string{"passkey"}))
+	qt.Check(t, qt.Equals(sess.AuthACR, "high"))
+	qt.Check(t, qt.Equals(sess.ACR, "high"))
+	qt.Check(t, qt.IsTrue(sess.AuthMFA))
+	qt.Check(t, qt.Equals((*events)[len(*events)-1].Type, event.TypeSessionReauthenticated))
+
+	err = a.VerifyReauth(ctx, ReauthVerifyRequest{Token: tok, Response: response})
+	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeInvalidRequest))
+}
+
+func TestReauthRefusesPasskeyOfAnotherAccount(t *testing.T) {
+	ctx := context.Background()
+	a, events := newPasskeyReauthAuth(t, StepUpRequirement{Methods: []string{"passkey"}, MaxAge: 5 * time.Minute}, nil)
+
+	carol := LoginRequest{Credentials: ClientCredentials{ClientID: "spa"}, Username: "carol", Password: "secret123"}
+	own := passkeytest.NewDevice(t)
+	foreign := passkeytest.NewDevice(t)
+
+	enrollPasskey(t, a, loginAs(t, a, alice("")).AccessToken, own)
+	enrollPasskey(t, a, loginAs(t, a, carol).AccessToken, foreign)
+
+	tok := loginAs(t, a, alice("")).AccessToken
+
+	res, err := a.BeginReauth(ctx, ReauthRequest{Token: tok, Action: "account.delete"})
+	qt.Assert(t, qt.IsNil(err))
+
+	err = a.VerifyReauth(ctx, ReauthVerifyRequest{Token: tok, Response: foreign.Get(t, res.Data, passkeytest.Origin)})
+	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeInvalidGrant))
+
+	last := (*events)[len(*events)-1]
+	qt.Check(t, qt.Equals(last.Type, event.TypeLoginFailure))
+	qt.Check(t, qt.Equals(last.UserID, "u1"))
+
+	// The attempt spent the challenge.
+	err = a.VerifyReauth(ctx, ReauthVerifyRequest{Token: tok, Response: own.Get(t, res.Data, passkeytest.Origin)})
+	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeInvalidRequest))
+
+	_, err = a.RequireStepUp(ctx, tok, "account.delete")
+	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeInsufficientUserAuthentication))
+}
+
+func TestPasskeyIsNoSecondFactorUnlessALevelSaysSo(t *testing.T) {
+	a, _ := newPasskeyReauthAuth(t, StepUpRequirement{MFA: true, MaxAge: 5 * time.Minute}, nil)
+
+	enrollPasskey(t, a, loginAs(t, a, alice("")).AccessToken, passkeytest.NewDevice(t))
+
+	_, err := a.BeginReauth(context.Background(), ReauthRequest{Token: loginAs(t, a, alice("")).AccessToken, Action: "account.delete"})
+	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeUnmetAuthenticationRequirements))
+}
+
+func TestPasskeyReauthLevelSurvivesRescoring(t *testing.T) {
+	ctx := context.Background()
+	a, _ := newPasskeyReauthAuth(t, StepUpRequirement{ACR: "high"}, []contract.ACRLevelConfig{
+		{Value: "low", Level: 1},
+		{Value: "high", Level: 2, AuthMethods: []string{"passkey"}, RequireMFA: true, MFASatisfiedByAMR: []string{"passkey"}},
+	})
+	d := passkeytest.NewDevice(t)
+	enrollPasskey(t, a, loginAs(t, a, alice("")).AccessToken, d)
+
+	tok := loginAs(t, a, alice("")).AccessToken
+
+	// A passkey enrolled in this session is not offered.
+	enrollPasskey(t, a, tok, passkeytest.NewDevice(t))
+
+	res, err := a.BeginReauth(ctx, ReauthRequest{Token: tok, Action: "account.delete"})
+	qt.Assert(t, qt.IsNil(err))
+
+	publicKey, _ := res.Data["publicKey"].(map[string]any)
+	allowed, _ := publicKey["allowCredentials"].([]any)
+	qt.Check(t, qt.HasLen(allowed, 1))
+
+	qt.Assert(t, qt.IsNil(a.VerifyReauth(ctx, ReauthVerifyRequest{Token: tok, Response: d.Get(t, res.Data, passkeytest.Origin)})))
+
+	_, sess, err := a.IntrospectToken(ctx, tok)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.Equals(sess.ACR, "high"))
+	qt.Check(t, qt.Equals(a.satisfiedACR(sess), "high"))
+	qt.Check(t, qt.IsTrue(a.mfaVerified(sess)))
+}
+
+// deliveringAuthenticator is a keyAuthenticator that sends its challenge.
+type deliveringAuthenticator struct {
+	keyAuthenticator
+	sender blockingSender
+}
+
+func (d *deliveringAuthenticator) Begin(context.Context, *authn.Flow) (authn.Challenge, error) {
+	return authn.Challenge{Delivery: d.sender}, nil
+}
+
+func TestReauthSendsItsChallenge(t *testing.T) {
+	ctx := context.Background()
+	sender := newBlockingSender()
+	close(sender.release)
+
+	store := authn.NewMemoryStore()
+	cfg := validConfig()
+	cfg.Throttle.AuthenticatorSendMax = 1
+
+	a, _, _ := newCredentialTestAuth(t, cfg, AuthenticatorStore(store), StepUp(requireFor("account.delete", StepUpRequirement{Methods: []string{"key"}})),
+		AuthenticatorRegistry(authn.Authenticators(map[string]authn.Authenticator{"key": &deliveringAuthenticator{keyAuthenticator{store: store}, sender}})))
+
+	enrollKey(t, a, loginAs(t, a, alice("")).AccessToken, "k1", "")
+
+	tok := loginAs(t, a, alice("")).AccessToken
+
+	_, err := a.BeginReauth(ctx, ReauthRequest{Token: tok, Action: "account.delete"})
+	qt.Assert(t, qt.IsNil(err))
+
+	select {
+	case <-sender.finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("challenge was not sent")
+	}
+
+	_, err = a.BeginReauth(ctx, ReauthRequest{Token: tok, Action: "account.delete"})
+	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeSlowDown))
+}
+
+func TestRemovingAPasskeyEndsSessionsItReauthenticated(t *testing.T) {
+	ctx := context.Background()
+	a, _ := newPasskeyReauthAuth(t, StepUpRequirement{Methods: []string{"passkey"}, MaxAge: 5 * time.Minute}, nil)
+	d := passkeytest.NewDevice(t)
+	enrollPasskey(t, a, loginAs(t, a, alice("")).AccessToken, d)
+
+	stepped := loginAs(t, a, alice("")).AccessToken
+	other := loginAs(t, a, alice("")).AccessToken
+
+	res, err := a.BeginReauth(ctx, ReauthRequest{Token: stepped, Action: "account.delete"})
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.IsNil(a.VerifyReauth(ctx, ReauthVerifyRequest{Token: stepped, Response: d.Get(t, res.Data, passkeytest.Origin)})))
+
+	_, sess, err := a.IntrospectToken(ctx, stepped)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.HasLen(sess.ReauthCredentials, 1))
+
+	_, revoked, err := a.RevokeCredential(ctx, "u1", "", "passkey", sess.ReauthCredentials[0].ID)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.HasLen(revoked, 1))
+	qt.Check(t, qt.Equals(revoked[0].ID, sess.ID))
+
+	_, _, err = a.IntrospectToken(ctx, stepped)
+	qt.Check(t, qt.IsNotNil(err))
+
+	_, _, err = a.IntrospectToken(ctx, other)
+	qt.Check(t, qt.IsNil(err))
+}
+
+func TestReauthRacingPasskeyRemoval(t *testing.T) {
+	ctx := context.Background()
+	a, events := newPasskeyReauthAuth(t, StepUpRequirement{Methods: []string{"passkey"}, MaxAge: 5 * time.Minute}, nil)
+	d := passkeytest.NewDevice(t)
+	enrollPasskey(t, a, loginAs(t, a, alice("")).AccessToken, d)
+
+	tok := loginAs(t, a, alice("")).AccessToken
+
+	res, err := a.BeginReauth(ctx, ReauthRequest{Token: tok, Action: "account.delete"})
+	qt.Assert(t, qt.IsNil(err))
+
+	a.authnStore = &vanishingStore{Store: a.authnStore, afterTouch: true}
+
+	err = a.VerifyReauth(ctx, ReauthVerifyRequest{Token: tok, Response: d.Get(t, res.Data, passkeytest.Origin)})
+	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeInvalidGrant))
+	qt.Check(t, qt.Equals((*events)[len(*events)-1].Type, event.TypeLoginFailure))
+
+	_, _, err = a.IntrospectToken(ctx, tok)
+	qt.Check(t, qt.IsNotNil(err))
+}
+
+// scriptedCredentialStore answers Touch with the next of errs, nil passing it on, while Get keeps
+// finding the credential, as with a removal that is not committed yet.
+type scriptedCredentialStore struct {
+	authn.Store
+
+	errs []error
+}
+
+func (s *scriptedCredentialStore) Touch(ctx context.Context, method, id string, at time.Time) error {
+	if len(s.errs) > 0 {
+		err := s.errs[0]
+		s.errs = s.errs[1:]
+
+		if err != nil {
+			return err
+		}
+	}
+
+	return s.Store.Touch(ctx, method, id, at)
+}
+
+func TestReauthChecksThePasskeyAgain(t *testing.T) {
+	for name, tt := range map[string]struct {
+		err   error
+		code  ErrorCode
+		alive bool
+	}{
+		"removal in progress": {authn.ErrCredentialNotFound, ErrCodeInvalidGrant, false},
+		"store down":          {errors.New("timeout"), ErrCodeServerError, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			a, _ := newPasskeyReauthAuth(t, StepUpRequirement{Methods: []string{"passkey"}, MaxAge: 5 * time.Minute}, nil)
+			d := passkeytest.NewDevice(t)
+			enrollPasskey(t, a, loginAs(t, a, alice("")).AccessToken, d)
+
+			tok := loginAs(t, a, alice("")).AccessToken
+
+			res, err := a.BeginReauth(ctx, ReauthRequest{Token: tok, Action: "account.delete"})
+			qt.Assert(t, qt.IsNil(err))
+
+			a.authnStore = &scriptedCredentialStore{Store: a.authnStore, errs: []error{nil, tt.err}}
+
+			err = a.VerifyReauth(ctx, ReauthVerifyRequest{Token: tok, Response: d.Get(t, res.Data, passkeytest.Origin)})
+			qt.Check(t, qt.Equals(oauthErrorCode(t, err), tt.code))
+
+			_, sess, err := a.IntrospectToken(ctx, tok)
+			qt.Assert(t, qt.Equals(err == nil, tt.alive))
+
+			if tt.alive {
+				// The session is what it was before.
+				qt.Check(t, qt.HasLen(sess.ReauthCredentials, 0))
+				qt.Check(t, qt.DeepEquals(sess.AuthMethods, []string{"pwd"}))
+
+				_, err = a.RequireStepUp(ctx, tok, "account.delete")
+				qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeInsufficientUserAuthentication))
+			}
+		})
+	}
+}
+
+func TestRemovingAFactorEndsSessionsItReauthenticated(t *testing.T) {
+	ctx := context.Background()
+	a := newMFATestAuth(t, mfaClient(client.MFAPolicyDisabled), mfa.NewMemoryStore(), StepUp(requireFor("account.delete", StepUpRequirement{MFA: true})))
+	seed := enrollTOTP(t, a, loginAs(t, a, alice("")).AccessToken)
+
+	stepped := loginAs(t, a, alice("")).AccessToken
+	other := loginAs(t, a, alice("")).AccessToken
+
+	// The session already holds another factor.
+	_, sess, err := a.IntrospectToken(ctx, stepped)
+	qt.Assert(t, qt.IsNil(err))
+
+	sess.MFAMethod = "recovery"
+	sess.MFAEnrollmentID = "r1"
+	qt.Assert(t, qt.IsNil(a.Sessions().Update(ctx, sess)))
+
+	_, err = a.BeginReauth(ctx, ReauthRequest{Token: stepped, Action: "account.delete", Method: totp.DriverName})
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.IsNil(a.VerifyReauth(ctx, ReauthVerifyRequest{Token: stepped, Response: map[string]any{"code": nextCode(t, seed)}})))
+
+	enrolled, err := mfa.Enrolled(ctx, a.mfaStore, "u1", totp.DriverName)
+	qt.Assert(t, qt.IsNil(err))
+
+	revoked, err := a.RevokeMFASessions(ctx, "u1", "", enrolled)
+	qt.Assert(t, qt.IsNil(err))
+
+	ids := make([]string, len(revoked))
+	for i, s := range revoked {
+		ids[i] = s.ID
+	}
+
+	qt.Check(t, qt.IsTrue(slices.Contains(ids, sess.ID)))
+
+	_, _, err = a.IntrospectToken(ctx, stepped)
+	qt.Check(t, qt.IsNotNil(err))
+
+	_, _, err = a.IntrospectToken(ctx, other)
+	qt.Check(t, qt.IsNil(err))
+}
+
+func TestReauthRacingFactorRemoval(t *testing.T) {
+	ctx := context.Background()
+	store := &scriptedMFAStore{Store: mfa.NewMemoryStore()}
+	a := newMFATestAuth(t, mfaClient(client.MFAPolicyDisabled), store, StepUp(requireFor("account.delete", StepUpRequirement{MFA: true})))
+	seed := enrollTOTP(t, a, loginAs(t, a, alice("")).AccessToken)
+	tok := loginAs(t, a, alice("")).AccessToken
+
+	_, err := a.BeginReauth(ctx, ReauthRequest{Token: tok, Action: "account.delete", Method: totp.DriverName})
+	qt.Assert(t, qt.IsNil(err))
+
+	store.errs = []error{nil, mfa.ErrNotEnrolled}
+
+	err = a.VerifyReauth(ctx, ReauthVerifyRequest{Token: tok, Response: map[string]any{"code": nextCode(t, seed)}})
+	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeInvalidGrant))
+
+	_, _, err = a.IntrospectToken(ctx, tok)
+	qt.Check(t, qt.IsNotNil(err))
+}
+
+func TestReauthCloneNamesThePasskeyOwner(t *testing.T) {
+	ctx := context.Background()
+	store := authn.NewMemoryStore()
+
+	var events []event.Event
+
+	cl := credentialClient()
+	a, err := New(newApp(t), validConfig(), extTestUsers{fakeUsers{
+		users:     map[string]UserInfo{"alice": {ID: "u2", Name: "Alice", Scope: "openid"}},
+		passwords: map[string]string{"alice": "secret123"},
+	}}, session.NewMemoryStore(), client.NewMemoryRegistry(cl),
+		AuthenticatorStore(store), StepUp(requireFor("account.delete", StepUpRequirement{Methods: []string{"key"}, MaxAge: time.Minute})),
+		AuthenticatorRegistry(authn.Authenticators(map[string]authn.Authenticator{"key": &clonedAuthenticator{keyAuthenticator{store: store}}})),
+		Events(event.SinkFunc(func(_ context.Context, e event.Event) { events = append(events, e) })))
+	qt.Assert(t, qt.IsNil(err))
+
+	enrollKey(t, a, login(t, a), "own", "")
+
+	tok := login(t, a)
+
+	_, err = a.BeginReauth(ctx, ReauthRequest{Token: tok, Action: "account.delete"})
+	qt.Assert(t, qt.IsNil(err))
+
+	err = a.VerifyReauth(ctx, ReauthVerifyRequest{Token: tok, Response: map[string]any{"key": "k1"}})
+	qt.Check(t, qt.IsNotNil(err))
+
+	last := events[len(events)-1]
+	qt.Check(t, qt.Equals(last.UserID, "u2"))
+	qt.Check(t, qt.Equals(last.Detail["credential_user_id"], any("u1")))
+}
+
+func TestRemovingAnEarlierPasskeyEndsSessionsItReauthenticated(t *testing.T) {
+	ctx := context.Background()
+	a, _ := newPasskeyReauthAuth(t, StepUpRequirement{Methods: []string{"passkey"}, MaxAge: time.Nanosecond}, nil)
+	first := passkeytest.NewDevice(t)
+	second := passkeytest.NewDevice(t)
+	enrollPasskey(t, a, loginAs(t, a, alice("")).AccessToken, first)
+	enrollPasskey(t, a, loginAs(t, a, alice("")).AccessToken, second)
+
+	tok := loginAs(t, a, alice("")).AccessToken
+
+	for _, d := range []*passkeytest.Device{first, second} {
+		res, err := a.BeginReauth(ctx, ReauthRequest{Token: tok, Action: "account.delete"})
+		qt.Assert(t, qt.IsNil(err))
+		qt.Assert(t, qt.IsNil(a.VerifyReauth(ctx, ReauthVerifyRequest{Token: tok, Response: d.Get(t, res.Data, passkeytest.Origin)})))
+	}
+
+	_, sess, err := a.IntrospectToken(ctx, tok)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.HasLen(sess.ReauthCredentials, 2))
+
+	_, revoked, err := a.RevokeCredential(ctx, "u1", "", "passkey", sess.ReauthCredentials[0].ID)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.HasLen(revoked, 1))
+}
+
+// datingAuthenticator is a keyAuthenticator that itself refuses keys enrolled too late.
+type datingAuthenticator struct {
+	keyAuthenticator
+}
+
+func (d *datingAuthenticator) Finish(ctx context.Context, flow *authn.Flow, state, response map[string]any) (authn.Identity, error) {
+	id, err := d.keyAuthenticator.Finish(ctx, flow, state, response)
+	if err != nil {
+		return authn.Identity{}, err
+	}
+
+	c, err := d.store.Get(ctx, flow.Method, id.CredentialID)
+	if err != nil || !c.CreatedAt.Before(flow.EnrolledBefore) {
+		return authn.Identity{}, authn.ErrVerificationFailed
+	}
+
+	return id, nil
+}
+
+func TestReauthTellsFinishTheEnrollmentLimit(t *testing.T) {
+	ctx := context.Background()
+	store := authn.NewMemoryStore()
+	a, _, _ := newCredentialTestAuth(t, nil, AuthenticatorStore(store), StepUp(requireFor("account.delete", StepUpRequirement{Methods: []string{"key"}})),
+		AuthenticatorRegistry(authn.Authenticators(map[string]authn.Authenticator{"key": &datingAuthenticator{keyAuthenticator{store: store}}})))
+
+	enrollKey(t, a, loginAs(t, a, alice("")).AccessToken, "k1", "")
+
+	tok := loginAs(t, a, alice("")).AccessToken
+
+	_, err := a.BeginReauth(ctx, ReauthRequest{Token: tok, Action: "account.delete"})
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.IsNil(a.VerifyReauth(ctx, ReauthVerifyRequest{Token: tok, Response: map[string]any{"key": "k1"}})))
+}
+
+// linkAuthenticator is a keyAuthenticator completed by following a link.
+type linkAuthenticator struct {
+	keyAuthenticator
+}
+
+func (*linkAuthenticator) Interaction() string {
+	return authn.InteractionLink
+}
+
+func TestReauthOffersNoLinkAuthenticator(t *testing.T) {
+	store := authn.NewMemoryStore()
+	a, _, _ := newCredentialTestAuth(t, nil, AuthenticatorStore(store), StepUp(requireFor("account.delete", StepUpRequirement{Methods: []string{"key"}})),
+		AuthenticatorRegistry(authn.Authenticators(map[string]authn.Authenticator{"key": &linkAuthenticator{keyAuthenticator{store: store}}})))
+
+	enrollKey(t, a, loginAs(t, a, alice("")).AccessToken, "k1", "")
+
+	_, err := a.BeginReauth(context.Background(), ReauthRequest{Token: loginAs(t, a, alice("")).AccessToken, Action: "account.delete"})
+	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeUnmetAuthenticationRequirements))
+}
+
+func TestWeakerReauthKeepsTheLevel(t *testing.T) {
+	ctx := context.Background()
+	store := authn.NewMemoryStore()
+	cfg := validConfig()
+	cfg.ACRLevels = []contract.ACRLevelConfig{{Value: "low", Level: 1}, {Value: "high", Level: 2, AuthMethods: []string{"key"}}}
+
+	a, _, _ := newCredentialTestAuth(t, cfg, AuthenticatorStore(store), StepUp(requireFor("account.delete", StepUpRequirement{MaxAge: time.Nanosecond})),
+		AuthenticatorRegistry(authn.Authenticators(map[string]authn.Authenticator{"key": &keyAuthenticator{store: store}, "card": &keyAuthenticator{store: store}})))
+
+	enroller := loginAs(t, a, alice("")).AccessToken
+
+	for _, method := range []string{"key", "card"} {
+		begin, err := a.BeginPasswordlessEnroll(ctx, PasswordlessEnrollRequest{Token: enroller, Method: method})
+		qt.Assert(t, qt.IsNil(err))
+
+		_, err = a.FinishPasswordlessEnroll(ctx, PasswordlessEnrollRequest{Token: enroller, Method: method, State: begin.State, Response: map[string]any{"key": method}})
+		qt.Assert(t, qt.IsNil(err))
+	}
+
+	tok := loginAs(t, a, alice("")).AccessToken
+
+	for _, method := range []string{"key", "card"} {
+		_, err := a.BeginReauth(ctx, ReauthRequest{Token: tok, Action: "account.delete", Method: method})
+		qt.Assert(t, qt.IsNil(err))
+		qt.Assert(t, qt.IsNil(a.VerifyReauth(ctx, ReauthVerifyRequest{Token: tok, Response: map[string]any{"key": method}})))
+
+		_, sess, err := a.IntrospectToken(ctx, tok)
+		qt.Assert(t, qt.IsNil(err))
+		qt.Check(t, qt.Equals(sess.ACR, "high"))
+		qt.Check(t, qt.IsTrue(levelSatisfied(a.acrLevel("high"), sess)))
+	}
 }

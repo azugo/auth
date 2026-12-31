@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"azugo.io/auth/contract"
 	"azugo.io/auth/mfa"
@@ -118,7 +119,7 @@ func (m *method) Backup() bool {
 }
 
 // BeginVerify is a no-op: recovery codes are self-contained.
-func (m *method) BeginVerify(context.Context, string) (string, map[string]any, error) {
+func (m *method) BeginVerify(context.Context, string, time.Time) (string, map[string]any, error) {
 	return "", nil, nil
 }
 

@@ -82,11 +82,11 @@ func (a *Auth) Register(ctx context.Context, in RegisterRequest) (RegisterResult
 	}
 
 	// Check allowed registration policies
-	if !cl.RegistrationPolicy.AllowsRegistration() {
+	if cl.ThirdParty() || !cl.RegistrationPolicy.AllowsRegistration() {
 		return RegisterResult{}, NewOAuthError(http.StatusBadRequest, ErrCodeUnauthorizedClient, "client does not allow registration")
 	}
 
-	if cl.RegistrationPolicy == client.RegistrationPolicySignIn && (!cl.GrantTypeAllowed(client.GrantTypePassword) || !cl.AuthMethodAllowed(client.AuthMethodPassword)) {
+	if cl.RegistrationPolicy == client.RegistrationPolicySignIn && (!cl.GrantTypeAllowed(client.GrantTypePassword) || !cl.SignInAllowed(client.AuthMethodPassword)) {
 		return RegisterResult{}, NewOAuthError(http.StatusBadRequest, ErrCodeUnauthorizedClient, "client is not allowed to sign in with a password")
 	}
 
@@ -258,7 +258,7 @@ func (a *Auth) Register(ctx context.Context, in RegisterRequest) (RegisterResult
 // notifyExistingAccount opens a password reset for the account already registered under address
 // through the first of the client's reset methods that can deliver to it.
 func (a *Auth) notifyExistingAccount(ctx context.Context, cl *client.Client, channel, address, ip string) {
-	if _, ok := a.users.(PasswordResetter); !ok || !cl.GrantTypeAllowed(client.GrantTypePassword) || !cl.AuthMethodAllowed(client.AuthMethodPassword) {
+	if _, ok := a.users.(PasswordResetter); !ok || !cl.GrantTypeAllowed(client.GrantTypePassword) || !cl.SignInAllowed(client.AuthMethodPassword) {
 		return
 	}
 

@@ -72,9 +72,12 @@ type Configuration struct {
 	// future. Default 1m; keep it under 2m.
 	DPoPProofWindow time.Duration `mapstructure:"dpop_proof_window"`
 	// DPoPNonceWindow is how long a DPoP server nonce stays current; the previous one is accepted
-	// too. It bounds the proof age of a client with the nonce DPoP policy instead of DPoPProofWindow.
+	// too. Where a nonce is required, it bounds the proof age instead of DPoPProofWindow.
 	// Default 1m.
 	DPoPNonceWindow time.Duration `mapstructure:"dpop_nonce_window"`
+	// DPoPResourceNonce requires a current server nonce in the proof presenting a DPoP-bound access
+	// token (RFC 9449 section 9). Default false.
+	DPoPResourceNonce bool `mapstructure:"dpop_resource_nonce"`
 	// BaseURL pins the public base URL used to resolve the issuer and the default cookie
 	// path instead of deriving them from the incoming request (proxies, split origin).
 	BaseURL string `mapstructure:"base_url" validate:"omitempty,url"`
@@ -276,6 +279,7 @@ func (c *Configuration) Bind(prefix string, v *viper.Viper) {
 	_ = v.BindEnv(prefix+".clock_skew", "AUTH_CLOCK_SKEW")
 	_ = v.BindEnv(prefix+".dpop_proof_window", "AUTH_DPOP_PROOF_WINDOW")
 	_ = v.BindEnv(prefix+".dpop_nonce_window", "AUTH_DPOP_NONCE_WINDOW")
+	_ = v.BindEnv(prefix+".dpop_resource_nonce", "AUTH_DPOP_RESOURCE_NONCE")
 	_ = v.BindEnv(prefix+".authenticator_state_ttl", "AUTH_AUTHENTICATOR_STATE_TTL")
 	_ = v.BindEnv(prefix+".authenticator_credential_max", "AUTH_AUTHENTICATOR_CREDENTIAL_MAX")
 	_ = v.BindEnv(prefix+".delivery_shutdown_timeout", "AUTH_DELIVERY_SHUTDOWN_TIMEOUT")

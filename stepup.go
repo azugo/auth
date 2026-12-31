@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"azugo.io/auth/authn"
 	"azugo.io/auth/client"
 	"azugo.io/auth/event"
 	"azugo.io/auth/mfa"
@@ -104,8 +105,8 @@ type ReauthVerifyRequest struct {
 	Token string
 	// Password is the proof of the password method.
 	Password string
-	// Response is the proof of an MFA method, e.g. {"code":"123456"}; nil polls an asynchronous
-	// one.
+	// Response is the proof of an MFA method, e.g. {"code":"123456"}, or of an enrolled
+	// passwordless credential; nil polls an asynchronous MFA method.
 	Response map[string]any
 	IP       string
 }
@@ -119,6 +120,10 @@ type reauthState struct {
 	// WithPassword requires the password together with the factor.
 	WithPassword   bool
 	PasswordProven bool
+	// Passwordless marks Method as an authenticator; FlowID and State belong to its challenge.
+	Passwordless bool
+	FlowID       string
+	State        map[string]any
 }
 
 // StepUpPolicy returns the configured step-up policy, or nil when none is set.
@@ -177,7 +182,7 @@ func (a *Auth) stepUpNeeded(ctx context.Context, sess *session.Session, action s
 }
 
 // RequireStepUp resolves the active first-party session behind token and checks it against the
-// step-up policy for action.
+// step-up policy for action. A session of a third-party client may only revoke sessions and API keys.
 func (a *Auth) RequireStepUp(ctx context.Context, tok, action string) (UserInfo, error) {
 	var (
 		info UserInfo
@@ -186,13 +191,19 @@ func (a *Auth) RequireStepUp(ctx context.Context, tok, action string) (UserInfo,
 	)
 
 	if tok == "" || strings.HasPrefix(tok, pasetoPrefix) {
-		info, sess, err = a.IntrospectFirstParty(ctx, tok)
+		info, sess, err = a.ownSession(ctx, tok)
 	} else {
 		info, sess, err = a.jwtSession(ctx, tok)
 	}
 
 	if err != nil {
 		return UserInfo{}, err
+	}
+
+	if action != ActionRevokeSession && action != ActionRevokeAPIKey {
+		if err := a.refuseThirdParty(ctx, sess.ClientID); err != nil {
+			return UserInfo{}, err
+		}
 	}
 
 	if err := a.checkStepUp(ctx, sess, action); err != nil {
@@ -274,7 +285,7 @@ func (a *Auth) checkStepUp(ctx context.Context, sess *session.Session, action st
 	if a.mfaStore != nil && slices.Contains(defaultStepUpActions, action) {
 		var err error
 
-		if enrollments, err = a.mfaStore.List(ctx, sess.UserID); err != nil {
+		if enrollments, err = a.configuredEnrollments(ctx, sess.UserID); err != nil {
 			return NewOAuthErrorFrom(err)
 		}
 	}
@@ -303,42 +314,51 @@ func (a *Auth) authACR(primary string, amr []string, mfaMethod string) string {
 	return ""
 }
 
-// reauthMethods returns the methods that can re-authenticate sc for req: the password, and MFA
-// factors among enrollments enrolled before the session was created, the second list naming
-// the factors that reach req's level only together with the password.
-func (a *Auth) reauthMethods(ctx context.Context, sc *stepContext, req StepUpRequirement, enrollments []*mfa.Enrollment) ([]string, []string, error) {
-	var out, withPassword []string
+// reauthOptions are the methods that can re-authenticate a session.
+type reauthOptions struct {
+	available []string
+	// withPassword are the factors that reach the required level only together with the password.
+	withPassword []string
+	// passwordless are the authenticators among available.
+	passwordless []string
+}
+
+// reauthMethods returns the methods that can re-authenticate sc for req: the password, and the MFA
+// factors among enrollments and passwordless credentials enrolled before the session was created.
+func (a *Auth) reauthMethods(ctx context.Context, sc *stepContext, req StepUpRequirement, enrollments []*mfa.Enrollment) (reauthOptions, error) {
+	var (
+		out       reauthOptions
+		permitted []string
+	)
 
 	_, passwords := a.users.(PasswordAuthenticator)
 
 	// The password is offered alone only when it reaches the required level on its own.
 	if passwords && !req.MFA && (len(req.Methods) == 0 || slices.Contains(req.Methods, amrPassword)) && a.ACRSatisfies(a.authACR(client.AuthMethodPassword, []string{amrPassword}, ""), req.ACR) {
-		out = append(out, reauthPassword)
+		out.available = append(out.available, reauthPassword)
 	}
 
-	if a.mfaStore == nil {
-		return out, nil, nil
-	}
+	if a.mfaStore != nil {
+		names, err := a.mfaMethods.Names(ctx)
+		if err != nil {
+			return reauthOptions{}, err
+		}
 
-	names, err := a.mfaMethods.Names(ctx)
-	if err != nil {
-		return nil, nil, err
+		permitted = filterMethods(names, sc.client, a.acrLevel(req.ACR))
 	}
-
-	permitted := filterMethods(names, sc.client, a.acrLevel(req.ACR))
 
 	for _, e := range enrollments {
 		name := e.Method
 
 		// A factor enrolled through this session proves nothing about who holds it, and a method
 		// configured under the password's name could not be told apart from it.
-		if !e.CreatedAt.Before(sc.sess.CreatedAt) || name == reauthPassword || slices.Contains(out, name) || !slices.Contains(permitted, name) {
+		if !e.CreatedAt.Before(sc.sess.CreatedAt) || name == reauthPassword || slices.Contains(out.available, name) || !slices.Contains(permitted, name) {
 			continue
 		}
 
 		m, err := a.mfaMethods.Get(ctx, name)
 		if err != nil {
-			return nil, nil, err
+			return reauthOptions{}, err
 		}
 
 		amr := mfa.MethodAMR(m)
@@ -353,18 +373,57 @@ func (a *Auth) reauthMethods(ctx context.Context, sc *stepContext, req StepUpReq
 
 		switch {
 		case a.ACRSatisfies(a.authACR("", amr, mfaMethod), req.ACR):
-			out = append(out, name)
+			out.available = append(out.available, name)
 		case passwords && a.ACRSatisfies(a.authACR(client.AuthMethodPassword, mergeAMR([]string{amrPassword}, amr), mfaMethod), req.ACR):
-			out = append(out, name)
-			withPassword = append(withPassword, name)
+			out.available = append(out.available, name)
+			out.withPassword = append(out.withPassword, name)
 		}
 	}
 
-	return out, withPassword, nil
+	if a.authnStore == nil {
+		return out, nil
+	}
+
+	credentials, err := a.authnStore.List(ctx, sc.sess.UserID)
+	if err != nil {
+		return reauthOptions{}, err
+	}
+
+	for _, c := range credentials {
+		name := c.Method
+
+		// Like a factor, a credential enrolled through this session proves nothing.
+		if !c.CreatedAt.Before(sc.sess.CreatedAt) || name == reauthPassword || slices.Contains(out.available, name) || !sc.client.AuthMethodAllowed(name) {
+			continue
+		}
+
+		// Credentials outlive the configuration entry of their method.
+		authenticator, _, err := a.authenticators.Get(ctx, name)
+		if err != nil {
+			continue
+		}
+
+		// A followed link can only finish a sign-in.
+		if authn.MethodInteraction(authenticator) == authn.InteractionLink {
+			continue
+		}
+
+		amr := authn.MethodAMR(name, authenticator)
+		acr := a.authACR(name, amr, "")
+
+		if len(req.Methods) > 0 && !intersects(amr, req.Methods) || req.MFA && !a.amrSatisfiesMFA(acr, amr) || !a.ACRSatisfies(acr, req.ACR) {
+			continue
+		}
+
+		out.available = append(out.available, name)
+		out.passwordless = append(out.passwordless, name)
+	}
+
+	return out, nil
 }
 
 // BeginReauth starts re-authenticating an active session for action, opening the challenge of
-// the selected MFA method.
+// the selected MFA method or passwordless authenticator.
 func (a *Auth) BeginReauth(ctx context.Context, in ReauthRequest) (ReauthResult, error) {
 	if !a.StepUpEnabled() {
 		return ReauthResult{}, NewOAuthError(http.StatusNotFound, ErrCodeInvalidRequest, "re-authentication is not enabled")
@@ -379,7 +438,7 @@ func (a *Auth) BeginReauth(ctx context.Context, in ReauthRequest) (ReauthResult,
 	var enrollments []*mfa.Enrollment
 
 	if a.mfaStore != nil {
-		if enrollments, err = a.mfaStore.List(ctx, sc.sess.UserID); err != nil {
+		if enrollments, err = a.configuredEnrollments(ctx, sc.sess.UserID); err != nil {
 			return ReauthResult{}, NewOAuthErrorFrom(err)
 		}
 	}
@@ -390,35 +449,80 @@ func (a *Auth) BeginReauth(ctx context.Context, in ReauthRequest) (ReauthResult,
 		return ReauthResult{}, NewOAuthError(http.StatusBadRequest, ErrCodeInvalidRequest, "re-authentication is not needed")
 	}
 
-	available, withPassword, err := a.reauthMethods(ctx, sc, req, enrollments)
+	options, err := a.reauthMethods(ctx, sc, req, enrollments)
 	if err != nil {
 		return ReauthResult{}, NewOAuthErrorFrom(err)
 	}
 
-	if len(available) == 0 {
+	if len(options.available) == 0 {
 		return ReauthResult{}, NewOAuthErrorFrom(ErrUnmetAuthenticationRequirements)
 	}
 
-	method := cmp.Or(in.Method, available[0])
-	if !slices.Contains(available, method) {
+	// The method and action outlive the request in the cached state.
+	method := cmp.Or(strings.Clone(in.Method), options.available[0])
+	if !slices.Contains(options.available, method) {
 		return ReauthResult{}, NewOAuthError(http.StatusBadRequest, ErrCodeInvalidRequest, "re-authentication method is not available")
 	}
 
-	st := reauthState{Action: in.Action, Method: method, WithPassword: slices.Contains(withPassword, method)}
-	res := ReauthResult{Available: available, Selected: method, Interaction: reauthPassword, Password: st.WithPassword}
+	st := reauthState{
+		Action:       strings.Clone(in.Action),
+		Method:       method,
+		WithPassword: slices.Contains(options.withPassword, method),
+		Passwordless: slices.Contains(options.passwordless, method),
+	}
+	res := ReauthResult{Available: options.available, Selected: method, Interaction: reauthPassword, Password: st.WithPassword}
 
 	expiresAt := time.Now().Add(a.config.AccessTokenTTL)
 	if expiresAt.After(sc.sess.ExpiresAt) {
 		expiresAt = sc.sess.ExpiresAt
 	}
 
-	if method != reauthPassword {
+	// The messages a re-authentication sends are capped per user and method.
+	sendKey := "authn:reauth:" + method + ":" + sc.sess.UserID
+
+	var delivery authn.Delivery
+
+	switch {
+	case method == reauthPassword:
+	case st.Passwordless:
+		authenticator, _, err := a.authenticators.Get(ctx, method)
+		if err != nil {
+			return ReauthResult{}, NewOAuthErrorFrom(err)
+		}
+
+		if st.FlowID, err = newJTI(); err != nil {
+			return ReauthResult{}, NewOAuthErrorFrom(err)
+		}
+
+		ch, err := authenticator.Begin(ctx, &authn.Flow{ID: st.FlowID, Method: method, UserID: sc.sess.UserID, EnrolledBefore: sc.sess.CreatedAt})
+		if err != nil {
+			return ReauthResult{}, NewOAuthErrorFrom(err)
+		}
+
+		if ch.Delivery != nil {
+			ok, retryAfter, err := a.authnsends.Allow(ctx, sendKey)
+			if err != nil {
+				return ReauthResult{}, NewOAuthErrorFrom(err)
+			}
+
+			if !ok {
+				a.Emit(ctx, event.Event{Type: event.TypeLockout, UserID: sc.sess.UserID, ClientID: sc.client.ID, IP: in.IP, Detail: map[string]any{"key": "authnsend", "authenticator": method}})
+
+				return ReauthResult{}, NewThrottledError(retryAfter)
+			}
+		}
+
+		delivery = ch.Delivery
+		st.State = ch.State
+		res.Interaction = authn.MethodInteraction(authenticator)
+		res.Data = ch.Data
+	default:
 		m, err := a.mfaMethods.Get(ctx, method)
 		if err != nil {
 			return ReauthResult{}, NewOAuthErrorFrom(err)
 		}
 
-		if st.ChallengeID, st.ChallengeData, err = a.openMFAChallenge(ctx, "reauth:"+sc.sess.ID, sc.sess.UserID, expiresAt, sc.client.ID, method, m); err != nil {
+		if st.ChallengeID, st.ChallengeData, err = a.openMFAChallenge(ctx, "reauth:"+sc.sess.ID, sc.sess.UserID, expiresAt, sc.sess.CreatedAt, sc.client.ID, method, m); err != nil {
 			return ReauthResult{}, err
 		}
 
@@ -427,7 +531,15 @@ func (a *Auth) BeginReauth(ctx context.Context, in ReauthRequest) (ReauthResult,
 	}
 
 	if err := setSynced(ctx, a.reauths, sc.sess.ID, st, cache.TTL[reauthState](time.Until(expiresAt))); err != nil {
+		if delivery != nil {
+			_ = a.authnsends.Refund(ctx, sendKey)
+		}
+
 		return ReauthResult{}, NewOAuthErrorFrom(err)
+	}
+
+	if delivery != nil {
+		a.deliver(ctx, delivery, "re-authentication challenge")
 	}
 
 	return res, nil
@@ -457,11 +569,14 @@ func (a *Auth) VerifyReauth(ctx context.Context, in ReauthVerifyRequest) error {
 	}
 
 	sess := sc.sess
+	before := *sess
 	detail := map[string]any{"method": st.Method, "action": st.Action}
 
 	var amr []string
 
 	mfaMethod := ""
+	credentialID := ""
+	enrollmentID := ""
 
 	// The password goes first, alone or ahead of a factor that needs it to reach the level.
 	if st.Method == reauthPassword || st.WithPassword && !st.PasswordProven {
@@ -510,7 +625,75 @@ func (a *Auth) VerifyReauth(ctx context.Context, in ReauthVerifyRequest) error {
 		amr = []string{amrPassword}
 	}
 
-	if st.Method != reauthPassword {
+	switch {
+	case st.Method == reauthPassword:
+	case st.Passwordless:
+		if in.Response == nil {
+			return NewOAuthError(http.StatusBadRequest, ErrCodeInvalidRequest, "response is required")
+		}
+
+		authenticator, _, err := a.authenticators.Get(ctx, st.Method)
+		if err != nil {
+			return NewOAuthErrorFrom(err)
+		}
+
+		// Each attempt spends a single-use challenge, so only the source is counted.
+		keys := throttleKeys("", in.IP)
+
+		if err := a.checkThrottle(ctx, keys, sc.client.ID, in.IP); err != nil {
+			return err
+		}
+
+		popped, err := a.reauths.Pop(ctx, sess.ID)
+		if err != nil || popped.FlowID != st.FlowID {
+			a.refundThrottle(ctx, keys)
+
+			return NewOAuthError(http.StatusBadRequest, ErrCodeInvalidRequest, "no re-authentication in progress")
+		}
+
+		identity, err := authenticator.Finish(ctx, &authn.Flow{ID: st.FlowID, Method: st.Method, UserID: sess.UserID, EnrolledBefore: sess.CreatedAt}, st.State, in.Response)
+
+		if cloned, ok := errors.AsType[*authn.CloneError](err); ok {
+			detail["credential_id"] = cloned.CredentialID
+			detail["reason"] = "credential cloned"
+
+			if cloned.UserID != sess.UserID {
+				detail["credential_user_id"] = cloned.UserID
+			}
+		}
+
+		var cred *authn.Credential
+
+		if err == nil {
+			cred, err = a.authnStore.Get(ctx, st.Method, identity.CredentialID)
+		}
+
+		// The credential must be the account's own and predate the session.
+		if err == nil && (identity.UserID != sess.UserID || cred.UserID != sess.UserID || !cred.CreatedAt.Before(sess.CreatedAt)) {
+			err = authn.ErrVerificationFailed
+		}
+
+		if err == nil {
+			err = a.authnStore.Touch(ctx, st.Method, cred.ID, time.Now())
+		}
+
+		if errors.Is(err, authn.ErrVerificationFailed) || errors.Is(err, authn.ErrCredentialNotFound) {
+			a.failThrottle(ctx, keys)
+			a.Emit(ctx, event.Event{Type: event.TypeLoginFailure, UserID: sess.UserID, ClientID: sc.client.ID, IP: in.IP, Detail: detail})
+
+			return NewOAuthError(http.StatusBadRequest, ErrCodeInvalidGrant, "re-authentication failed")
+		}
+
+		a.refundThrottle(ctx, keys)
+
+		if err != nil {
+			return NewOAuthErrorFrom(err)
+		}
+
+		detail["credential_id"] = cred.ID
+		credentialID = cred.ID
+		amr = authn.MethodAMR(st.Method, authenticator)
+	default:
 		identity := "mfa:" + sess.UserID
 		keys := throttleKeys(identity, in.IP)
 
@@ -569,6 +752,11 @@ func (a *Auth) VerifyReauth(ctx context.Context, in ReauthVerifyRequest) error {
 			return NewOAuthError(http.StatusBadRequest, ErrCodeInvalidGrant, "re-authentication failed")
 		}
 
+		enrollmentID = v.EnrollmentID
+		if !slices.Contains(sess.ReauthEnrollmentIDs, enrollmentID) {
+			sess.ReauthEnrollmentIDs = append(slices.Clone(sess.ReauthEnrollmentIDs), enrollmentID)
+		}
+
 		if !mfa.MethodBackup(m) {
 			mfaMethod = st.Method
 
@@ -585,19 +773,67 @@ func (a *Auth) VerifyReauth(ctx context.Context, in ReauthVerifyRequest) error {
 	sess.LastSeen = sess.AuthTime
 	sess.IdleExpiresAt = a.idleExpiresAt(sess.AuthTime)
 	sess.AuthMethods = amr
-	sess.AuthMFA = st.Method != reauthPassword
 	// A re-authentication proves only itself, never the session's original primary method.
 	var primary string
-	if slices.Contains(amr, amrPassword) {
+
+	switch {
+	case st.Passwordless:
+		primary = st.Method
+
+		if ref := (session.CredentialRef{Method: st.Method, ID: credentialID}); !slices.Contains(sess.ReauthCredentials, ref) {
+			sess.ReauthCredentials = append(slices.Clone(sess.ReauthCredentials), ref)
+		}
+	case slices.Contains(amr, amrPassword):
 		primary = client.AuthMethodPassword
 	}
 
 	sess.AuthACR = a.authACR(primary, amr, mfaMethod)
+	sess.AuthMFA = st.Method != reauthPassword
 	sess.AMR = mergeAMR(sess.AMR, amr)
 	sess.ACR = a.satisfiedACR(sess)
 
+	if st.Passwordless {
+		sess.AuthMFA = a.amrSatisfiesMFA(sess.AuthACR, amr)
+	}
+
 	if err := a.sessions.Update(ctx, sess); err != nil {
 		return NewOAuthErrorFrom(err)
+	}
+
+	var touchErr error
+
+	failure := event.TypeLoginFailure
+
+	// A removal that listed the sessions before this update could not match this one. The check is a
+	// write, so it waits for a removal that is not committed yet.
+	switch {
+	case credentialID != "":
+		touchErr = a.authnStore.Touch(ctx, st.Method, credentialID, time.Now())
+	case enrollmentID != "":
+		failure = event.TypeMFAFailure
+		touchErr = a.mfaStore.Touch(ctx, sess.UserID, enrollmentID, time.Now())
+	}
+
+	if errors.Is(touchErr, authn.ErrCredentialNotFound) || errors.Is(touchErr, mfa.ErrNotEnrolled) {
+		if err := a.abandonSession(ctx, sess); err != nil {
+			return err
+		}
+
+		detail["reason"] = "factor removed"
+		a.Emit(ctx, event.Event{Type: failure, UserID: sess.UserID, ClientID: sc.client.ID, IP: in.IP, Detail: detail})
+
+		return NewOAuthError(http.StatusBadRequest, ErrCodeInvalidGrant, "re-authentication failed")
+	}
+
+	// Without an answer the session goes back to what it was, or ends when it cannot.
+	if touchErr != nil {
+		if err := a.sessions.Update(ctx, &before); err != nil {
+			if err := a.abandonSession(ctx, sess); err != nil {
+				return err
+			}
+		}
+
+		return NewOAuthErrorFrom(touchErr)
 	}
 
 	_ = deleteSynced(ctx, a.reauths, sess.ID)

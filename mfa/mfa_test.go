@@ -3,6 +3,7 @@ package mfa
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 	"unsafe"
@@ -22,7 +23,7 @@ func (fakeMethod) FinishEnroll(context.Context, string, []byte, map[string]any) 
 	return nil, nil
 }
 
-func (fakeMethod) BeginVerify(context.Context, string) (string, map[string]any, error) {
+func (fakeMethod) BeginVerify(context.Context, string, time.Time) (string, map[string]any, error) {
 	return "", nil, nil
 }
 
@@ -31,6 +32,13 @@ func (fakeMethod) Verify(context.Context, string, string, map[string]any) (Verif
 }
 
 type fakeDriver struct{ fail bool }
+
+// entryDriver cannot work without a configuration entry.
+type entryDriver struct{}
+
+func (entryDriver) Open(Store, *contract.MFAMethodConfig) (Method, error) {
+	return nil, fmt.Errorf("key is required: %w", ErrNotConfigured)
+}
 
 func (d fakeDriver) Open(_ Store, cfg *contract.MFAMethodConfig) (Method, error) {
 	if d.fail || cfg.Config["fail"] == "yes" {
@@ -43,6 +51,18 @@ func (d fakeDriver) Open(_ Store, cfg *contract.MFAMethodConfig) (Method, error)
 func init() {
 	Register("fake", fakeDriver{})
 	Register("broken", fakeDriver{fail: true})
+	Register("entry", entryDriver{})
+}
+
+func TestRegistryTellsAnOutageFromAMissingEntry(t *testing.T) {
+	r := NewConfigRegistry(&contract.Configuration{}, NewMemoryStore())
+
+	_, err := r.Get(context.Background(), "entry")
+	qt.Check(t, qt.ErrorIs(err, ErrUnknownMethod))
+
+	_, err = r.Get(context.Background(), "broken")
+	qt.Check(t, qt.ErrorMatches(err, ".*boom"))
+	qt.Check(t, qt.IsFalse(errors.Is(err, ErrUnknownMethod)))
 }
 
 func TestRegistryResolvesConfiguredAndZeroConfigDrivers(t *testing.T) {

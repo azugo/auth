@@ -15,7 +15,7 @@ func TestChallengeLifecycle(t *testing.T) {
 	store := mfa.NewMemoryStore()
 
 	_, err := driver{}.Open(store, &contract.MFAMethodConfig{Name: "push", Driver: "push"})
-	qt.Check(t, qt.IsNotNil(err))
+	qt.Check(t, qt.ErrorIs(err, mfa.ErrNotConfigured))
 
 	m, err := driver{}.Open(store, &contract.MFAMethodConfig{Name: "push", Driver: "push", Config: map[string]string{"callback_secret": "s"}})
 	qt.Assert(t, qt.IsNil(err))
@@ -29,10 +29,10 @@ func TestChallengeLifecycle(t *testing.T) {
 	qt.Assert(t, qt.IsNil(err))
 	qt.Assert(t, qt.IsNil(store.Enroll(ctx, &mfa.Enrollment{ID: "e1", UserID: "u1", Method: "push", Label: "Phone", Secret: device})))
 
-	_, _, err = m.BeginVerify(ctx, "u2")
+	_, _, err = m.BeginVerify(ctx, "u2", time.Time{})
 	qt.Check(t, qt.ErrorIs(err, mfa.ErrNotEnrolled))
 
-	id, data, err := m.BeginVerify(ctx, "u1")
+	id, data, err := m.BeginVerify(ctx, "u1", time.Time{})
 	qt.Assert(t, qt.IsNil(err))
 	qt.Check(t, qt.IsTrue(id != ""))
 	qt.Check(t, qt.IsTrue(data["transaction"] != ""))
@@ -64,7 +64,7 @@ func TestChallengeLifecycle(t *testing.T) {
 	qt.Check(t, qt.Equals(res.Result, mfa.VerifyDenied))
 
 	// Expired challenges are rejected and cannot be settled through the development helper.
-	expired, _, err := m.BeginVerify(ctx, "u1")
+	expired, _, err := m.BeginVerify(ctx, "u1", time.Time{})
 	qt.Assert(t, qt.IsNil(err))
 
 	pm := m.(*method)
@@ -76,7 +76,7 @@ func TestChallengeLifecycle(t *testing.T) {
 	qt.Assert(t, qt.IsNil(err))
 	qt.Check(t, qt.Equals(res.Result, mfa.VerifyDenied))
 
-	expired, _, err = m.BeginVerify(ctx, "u1")
+	expired, _, err = m.BeginVerify(ctx, "u1", time.Time{})
 	qt.Assert(t, qt.IsNil(err))
 
 	pm.mu.Lock()

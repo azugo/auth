@@ -12,6 +12,7 @@ import (
 	"azugo.io/auth"
 	"azugo.io/auth/client"
 	"azugo.io/auth/contract"
+	"azugo.io/auth/dpop"
 	"azugo.io/auth/internal/dpoptest"
 	"azugo.io/auth/token"
 
@@ -258,4 +259,44 @@ func TestReadAccessTokenChallengesWithDPoP(t *testing.T) {
 	qt.Check(t, qt.IsTrue(strings.HasPrefix(challenge, `DPoP `)))
 	qt.Check(t, qt.StringContains(challenge, `error="invalid_token"`))
 	qt.Check(t, qt.StringContains(challenge, `algs="ES256`))
+}
+
+func TestAuthMiddlewareDPoPResourceNonce(t *testing.T) {
+	a := newTestAuth(t, &client.Client{
+		ID: "spa", GrantTypes: []string{client.GrantTypePassword},
+		AllowedAuthMethods: []string{client.AuthMethodPassword}, ResponseMode: client.ResponseModeJSON,
+	})
+	key := dpoptest.NewKey(t)
+	tok := dpopLoginFor(t, a, key).AccessToken
+	a.Config().DPoPResourceNonce = true
+
+	app := newTestApp(t)
+	app.Use(Auth(a))
+	app.Get("/", func(ctx *azugo.Context) { ctx.Text(ctx.User().ID()) })
+
+	tc := app.TestClient()
+
+	get := func(proof string) (int, string, string) {
+		resp, err := tc.Get("/", tc.WithHeader("Authorization", "DPoP "+tok), tc.WithHeader("DPoP", proof))
+		qt.Assert(t, qt.IsNil(err))
+
+		defer fasthttp.ReleaseResponse(resp)
+
+		qt.Check(t, qt.StringContains(string(resp.Header.Peek("Access-Control-Expose-Headers")), "DPoP-Nonce"))
+
+		return resp.StatusCode(), string(resp.Header.Peek("DPoP-Nonce")), string(resp.Header.Peek("WWW-Authenticate"))
+	}
+
+	status, nonce, challenge := get(key.AccessProof(t, "GET", testURL, tok))
+	qt.Check(t, qt.Equals(status, 401))
+	qt.Check(t, qt.StringContains(challenge, `DPoP error="use_dpop_nonce"`))
+	qt.Assert(t, qt.Not(qt.Equals(nonce, "")))
+
+	status, _, _ = get(key.Proof(t, "GET", testURL, map[string]any{"ath": dpop.Hash(tok), "nonce": "stale"}))
+	qt.Check(t, qt.Equals(status, 401))
+
+	// An accepted request hands out the nonce for the next one.
+	status, nonce, _ = get(key.Proof(t, "GET", testURL, map[string]any{"ath": dpop.Hash(tok), "nonce": nonce}))
+	qt.Check(t, qt.Equals(status, 200))
+	qt.Check(t, qt.Not(qt.Equals(nonce, "")))
 }

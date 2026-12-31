@@ -1,9 +1,11 @@
 package auth
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/url"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,10 +13,13 @@ import (
 
 	"azugo.io/auth/client"
 	"azugo.io/auth/contract"
+	"azugo.io/auth/event"
 	"azugo.io/auth/internal/mfatest"
+	"azugo.io/auth/internal/passkeytest"
 	"azugo.io/auth/mfa"
 	_ "azugo.io/auth/mfa/recovery"
 	"azugo.io/auth/mfa/totp"
+	"azugo.io/auth/mfa/webauthn"
 	"azugo.io/auth/session"
 	"azugo.io/auth/token"
 
@@ -1209,4 +1214,364 @@ func TestBrowserLogoutWithoutTokenClearsNoCookie(t *testing.T) {
 	qt.Assert(t, qt.IsNil(err))
 	qt.Check(t, qt.IsNil(res.ClearCookie))
 	qt.Check(t, qt.Equals(res.Redirect, "/"))
+}
+
+func TestLoginWithWebAuthnFactor(t *testing.T) {
+	ctx := context.Background()
+	a := newMFATestAuth(t, mfaClient(client.MFAPolicyOptional), mfa.NewMemoryStore())
+	a.Config().Throttle.MFAResendCooldown = time.Minute
+	a.Config().MFAMethods = []MFAMethodConfig{{Driver: webauthn.DriverName, Config: map[string]string{"rp_id": passkeytest.RPID, "origins": passkeytest.Origin}}}
+
+	d := passkeytest.NewDevice(t)
+	first := loginAs(t, a, alice("")).AccessToken
+
+	data, err := a.BeginMFAEnroll(ctx, MFAEnrollRequest{Token: first, Method: webauthn.DriverName})
+	qt.Assert(t, qt.IsNil(err))
+
+	_, err = a.FinishMFAEnroll(ctx, MFAEnrollRequest{Token: first, Method: webauthn.DriverName, Response: d.Create(t, data, passkeytest.Origin)})
+	qt.Assert(t, qt.IsNil(err))
+
+	res := loginAs(t, a, alice(""))
+	qt.Assert(t, qt.Equals(res.Status, session.StatusPendingMFA))
+	qt.Check(t, qt.Equals(res.Interaction, webauthn.Interaction))
+
+	// A challenge sends nothing, so a new one is not held back by the resend limits.
+	for range 5 {
+		res, err = a.ResendMFA(ctx, MFAStepRequest{Token: res.StepToken})
+		qt.Assert(t, qt.IsNil(err))
+	}
+
+	done, err := a.VerifyMFA(ctx, MFAStepRequest{Token: res.StepToken, Response: d.Get(t, res.Data, passkeytest.Origin)})
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.Equals(done.Status, session.StatusActive))
+	qt.Check(t, qt.DeepEquals(done.AMR, []string{"pwd", "webauthn", "mfa"}))
+}
+
+func TestNewRefusesMFAMethodThatFailsToOpen(t *testing.T) {
+	cfg := validConfig()
+	cfg.MFAMethods = []MFAMethodConfig{{Driver: webauthn.DriverName, Config: map[string]string{"rp_id": passkeytest.RPID}}}
+
+	_, err := New(newApp(t), cfg, fakeUsers{}, session.NewMemoryStore(), client.NewMemoryRegistry(), MFAStore(mfa.NewMemoryStore()))
+	qt.Check(t, qt.ErrorMatches(err, "failed to open MFA method.*"))
+}
+
+func TestEnrolledFactorThatFailsToOpenIsNotSkipped(t *testing.T) {
+	store := mfa.NewMemoryStore()
+	a := newMFATestAuth(t, mfaClient(client.MFAPolicyOptional), store)
+	qt.Assert(t, qt.IsNil(store.Enroll(context.Background(), &mfa.Enrollment{ID: "e1", UserID: "u1", Method: "key", CreatedAt: time.Now()})))
+
+	// The entry breaks at runtime, after New checked it.
+	a.Config().MFAMethods = []MFAMethodConfig{{Name: "key", Driver: webauthn.DriverName}}
+
+	_, err := a.Login(context.Background(), alice(""))
+	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeServerError))
+
+	// A method taken out of the configuration no longer counts.
+	a.Config().MFAMethods = nil
+
+	qt.Check(t, qt.Equals(loginAs(t, a, alice("")).Status, session.StatusActive))
+}
+
+func TestRemovedMFAEntryNeedingConfigDoesNotFailLogin(t *testing.T) {
+	store := mfa.NewMemoryStore()
+	a := newMFATestAuth(t, mfaClient(client.MFAPolicyOptional), store)
+	qt.Assert(t, qt.IsNil(store.Enroll(context.Background(), &mfa.Enrollment{ID: "e1", UserID: "u1", Method: webauthn.DriverName, CreatedAt: time.Now()})))
+
+	// The driver stays imported, so it is known but has no configuration.
+	qt.Check(t, qt.Equals(loginAs(t, a, alice("")).Status, session.StatusActive))
+}
+
+func TestBrokenFactorDoesNotLowerTheLevel(t *testing.T) {
+	store := mfa.NewMemoryStore()
+	cl := mfaClient(client.MFAPolicyDisabled)
+	cl.DefaultACR = "loa2"
+
+	a := newMFATestAuth(t, cl, store)
+	a.Config().ACRLevels = acrLadder()
+	qt.Assert(t, qt.IsNil(store.Enroll(context.Background(), &mfa.Enrollment{ID: "e1", UserID: "u1", Method: "key", CreatedAt: time.Now()})))
+
+	a.Config().MFAMethods = []MFAMethodConfig{{Name: "key", Driver: webauthn.DriverName}}
+
+	_, err := a.Login(context.Background(), alice(""))
+	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeServerError))
+
+	// A login that asks for no factor does not need it.
+	qt.Check(t, qt.Equals(loginAs(t, a, alice("loa1")).Status, session.StatusActive))
+}
+
+func TestWebAuthnFactorIgnoresTheSendBudget(t *testing.T) {
+	ctx := context.Background()
+	cfg := validConfig()
+	cfg.Throttle = contract.ThrottleConfig{Enabled: true, MaxAttempts: 2, Window: time.Minute, LockoutTTL: time.Minute}
+	cfg.MFAMethods = []MFAMethodConfig{{Driver: webauthn.DriverName, Config: map[string]string{"rp_id": passkeytest.RPID, "origins": passkeytest.Origin}}}
+
+	a := newGrantsTestAuth(t, cfg, []Option{MFAStore(mfa.NewMemoryStore())}, mfaClient(client.MFAPolicyOptional))
+	first := loginAs(t, a, alice("")).AccessToken
+
+	data, err := a.BeginMFAEnroll(ctx, MFAEnrollRequest{Token: first, Method: webauthn.DriverName})
+	qt.Assert(t, qt.IsNil(err))
+
+	_, err = a.FinishMFAEnroll(ctx, MFAEnrollRequest{Token: first, Method: webauthn.DriverName, Response: passkeytest.NewDevice(t).Create(t, data, passkeytest.Origin)})
+	qt.Assert(t, qt.IsNil(err))
+
+	// Challenges of other methods used the budget up.
+	for range 2 {
+		qt.Assert(t, qt.IsNil(a.checkThrottle(ctx, []string{"mfa-open:u1"}, "spa", "")))
+		a.failThrottle(ctx, []string{"mfa-open:u1"})
+	}
+
+	qt.Assert(t, qt.Equals(oauthErrorCode(t, a.checkThrottle(ctx, []string{"mfa-open:u1"}, "spa", "")), ErrCodeSlowDown))
+	qt.Check(t, qt.Equals(loginAs(t, a, alice("")).Status, session.StatusPendingMFA))
+}
+
+func TestDeniedFactorReasonIsAudited(t *testing.T) {
+	var events []event.Event
+
+	a := newMFATestAuth(t, mfaClient(client.MFAPolicyOptional), mfa.NewMemoryStore(),
+		Events(event.SinkFunc(func(_ context.Context, e event.Event) { events = append(events, e) })))
+
+	_, err := a.settleFactor(context.Background(), "u1", "spa", "", mfa.Verification{Result: mfa.VerifyDenied, EnrollmentID: "e1", Reason: "credential cloned"}, nil, map[string]any{"method": "key"})
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.HasLen(events, 1))
+	qt.Check(t, qt.DeepEquals(events[0].Detail, map[string]any{"method": "key", "enrollment_id": "e1", "reason": "credential cloned"}))
+}
+
+// downDriver needs no configuration entry and cannot be opened.
+type downDriver struct{}
+
+func (downDriver) Open(mfa.Store, *contract.MFAMethodConfig) (mfa.Method, error) {
+	return nil, errors.New("gateway unreachable")
+}
+
+func init() {
+	mfa.Register("down", downDriver{})
+}
+
+func TestUnconfiguredDriverOutageIsNotSkipped(t *testing.T) {
+	store := mfa.NewMemoryStore()
+	a := newMFATestAuth(t, mfaClient(client.MFAPolicyOptional), store)
+	qt.Assert(t, qt.IsNil(store.Enroll(context.Background(), &mfa.Enrollment{ID: "e1", UserID: "u1", Method: "down", CreatedAt: time.Now()})))
+
+	_, err := a.Login(context.Background(), alice(""))
+	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeServerError))
+}
+
+// scriptedMFAStore answers Touch with the next of errs, nil passing it on.
+type scriptedMFAStore struct {
+	mfa.Store
+
+	errs []error
+}
+
+func (s *scriptedMFAStore) Touch(ctx context.Context, userID, id string, at time.Time) error {
+	if len(s.errs) > 0 {
+		err := s.errs[0]
+		s.errs = s.errs[1:]
+
+		if err != nil {
+			return err
+		}
+	}
+
+	return s.Store.Touch(ctx, userID, id, at)
+}
+
+func TestLoginRacingFactorRemoval(t *testing.T) {
+	for name, errs := range map[string][]error{
+		"while verified":           {mfa.ErrNotEnrolled},
+		"after session was stored": {nil, mfa.ErrNotEnrolled},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			store := &scriptedMFAStore{Store: mfa.NewMemoryStore()}
+			a := newMFATestAuth(t, mfaClient(client.MFAPolicyOptional), store)
+			seed := enrollTOTP(t, a, loginAs(t, a, alice("")).AccessToken)
+			pending := loginAs(t, a, alice(""))
+
+			store.errs = errs
+
+			_, err := a.VerifyMFA(ctx, MFAStepRequest{Token: pending.StepToken, Response: map[string]any{"code": nextCode(t, seed)}})
+			qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeInvalidGrant))
+			qt.Check(t, qt.HasLen(store.errs, 0))
+
+			all, _, err := a.Sessions().(session.Lister).List(ctx, "u1", nil, nil)
+			qt.Assert(t, qt.IsNil(err))
+
+			for _, s := range all {
+				qt.Check(t, qt.IsFalse(s.Active() && s.MFAEnrollmentID != "" && s.LoggedInAt.After(s.CreatedAt)))
+			}
+		})
+	}
+}
+
+func TestEnrollRacingFactorRemoval(t *testing.T) {
+	outage := errors.New("store down")
+
+	for name, tc := range map[string]struct {
+		policy client.MFAPolicy
+		err    error
+		code   ErrorCode
+		kept   bool
+	}{
+		"removed from an active session": {client.MFAPolicyOptional, mfa.ErrNotEnrolled, ErrCodeInvalidGrant, false},
+		"removed during login":           {client.MFAPolicyRequired, mfa.ErrNotEnrolled, ErrCodeInvalidGrant, false},
+		"outage on an active session":    {client.MFAPolicyOptional, outage, ErrCodeServerError, true},
+		"outage during login":            {client.MFAPolicyRequired, outage, ErrCodeServerError, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			store := &scriptedMFAStore{Store: mfa.NewMemoryStore()}
+			a := newMFATestAuth(t, mfaClient(tc.policy), store)
+			res := loginAs(t, a, alice(""))
+			tok := cmp.Or(res.AccessToken, res.StepToken)
+
+			data, err := a.BeginMFAEnroll(ctx, MFAEnrollRequest{Token: tok, Method: totp.DriverName})
+			qt.Assert(t, qt.IsNil(err))
+
+			seed, _ := data["secret"].(string)
+			code, err := totp.GenerateCode(seed, time.Now())
+			qt.Assert(t, qt.IsNil(err))
+
+			store.errs = []error{tc.err}
+
+			_, err = a.FinishMFAEnroll(ctx, MFAEnrollRequest{Token: tok, Method: totp.DriverName, Response: map[string]any{"code": code}})
+			qt.Check(t, qt.Equals(oauthErrorCode(t, err), tc.code))
+			qt.Check(t, qt.HasLen(store.errs, 0))
+
+			all, _, err := a.Sessions().(session.Lister).List(ctx, "u1", nil, nil)
+			qt.Assert(t, qt.IsNil(err))
+
+			active := 0
+
+			for _, s := range all {
+				if s.Valid() {
+					active++
+
+					qt.Check(t, qt.Equals(s.MFAEnrollmentID, ""))
+				}
+			}
+
+			qt.Check(t, qt.Equals(active == 1, tc.kept))
+		})
+	}
+}
+
+// recoveringRegistry misses TOTP when listing, as when its driver fails to open once.
+type recoveringRegistry struct {
+	mfa.Registry
+
+	down bool
+}
+
+func (r *recoveringRegistry) Names(ctx context.Context) ([]string, error) {
+	names, err := r.Registry.Names(ctx)
+	if r.down {
+		names = slices.DeleteFunc(names, func(n string) bool { return n == totp.DriverName })
+	}
+
+	return names, err
+}
+
+func TestFactorRecoveringDuringLoginIsAskedFor(t *testing.T) {
+	a := newMFATestAuth(t, mfaClient(client.MFAPolicyOptional), mfa.NewMemoryStore())
+	enrollTOTP(t, a, loginAs(t, a, alice("")).AccessToken)
+
+	a.mfaMethods = &recoveringRegistry{Registry: a.mfaMethods, down: true}
+
+	res := loginAs(t, a, alice(""))
+	qt.Check(t, qt.Equals(res.Status, session.StatusPendingMFA))
+}
+
+func TestRemovedMethodDoesNotBlockEnrollment(t *testing.T) {
+	for _, policy := range []client.MFAPolicy{client.MFAPolicyOptional, client.MFAPolicyRequired} {
+		t.Run(string(policy), func(t *testing.T) {
+			store := mfa.NewMemoryStore()
+			a := newMFATestAuth(t, mfaClient(policy), store)
+			qt.Assert(t, qt.IsNil(store.Enroll(context.Background(), &mfa.Enrollment{ID: "e1", UserID: "u1", Method: "removed", CreatedAt: time.Now().Add(-time.Hour)})))
+
+			res := loginAs(t, a, alice(""))
+			enrollTOTP(t, a, cmp.Or(res.AccessToken, res.StepToken))
+
+			qt.Check(t, qt.Equals(loginAs(t, a, alice("")).Status, session.StatusPendingMFA))
+		})
+	}
+}
+
+func TestBrokenMethodStillBlocksEnrollment(t *testing.T) {
+	store := mfa.NewMemoryStore()
+	a := newMFATestAuth(t, mfaClient(client.MFAPolicyOptional), store)
+	tok := loginAs(t, a, alice("")).AccessToken
+	qt.Assert(t, qt.IsNil(store.Enroll(context.Background(), &mfa.Enrollment{ID: "e1", UserID: "u1", Method: "down", CreatedAt: time.Now()})))
+
+	_, err := a.BeginMFAEnroll(context.Background(), MFAEnrollRequest{Token: tok, Method: totp.DriverName})
+	qt.Check(t, qt.IsNotNil(err))
+}
+
+// gatedMethod holds every FinishEnroll until all of them have verified.
+type gatedMethod struct {
+	mfa.Method
+
+	verified *sync.WaitGroup
+}
+
+func (m gatedMethod) FinishEnroll(ctx context.Context, userID string, state []byte, response map[string]any) ([]byte, error) {
+	secret, err := m.Method.FinishEnroll(ctx, userID, state, response)
+	m.verified.Done()
+	m.verified.Wait()
+
+	return secret, err
+}
+
+type gatedRegistry struct {
+	mfa.Registry
+
+	verified *sync.WaitGroup
+}
+
+func (r gatedRegistry) Get(ctx context.Context, name string) (mfa.Method, error) {
+	m, err := r.Registry.Get(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+
+	return gatedMethod{Method: m, verified: r.verified}, nil
+}
+
+func TestEnrollmentFinishesOnce(t *testing.T) {
+	ctx := context.Background()
+	store := mfa.NewMemoryStore()
+	a := newMFATestAuth(t, mfaClient(client.MFAPolicyOptional), store)
+	tok := loginAs(t, a, alice("")).AccessToken
+
+	data, err := a.BeginMFAEnroll(ctx, MFAEnrollRequest{Token: tok, Method: totp.DriverName})
+	qt.Assert(t, qt.IsNil(err))
+
+	seed, _ := data["secret"].(string)
+
+	// A mistyped code can be corrected.
+	_, err = a.FinishMFAEnroll(ctx, MFAEnrollRequest{Token: tok, Method: totp.DriverName, Response: map[string]any{"code": "x"}})
+	qt.Assert(t, qt.IsNotNil(err))
+
+	code, err := totp.GenerateCode(seed, time.Now())
+	qt.Assert(t, qt.IsNil(err))
+
+	var verified, done sync.WaitGroup
+
+	verified.Add(2)
+
+	a.mfaMethods = gatedRegistry{Registry: a.mfaMethods, verified: &verified}
+	errs := make([]error, 2)
+
+	for i := range errs {
+		done.Go(func() {
+			_, errs[i] = a.FinishMFAEnroll(ctx, MFAEnrollRequest{Token: tok, Method: totp.DriverName, Response: map[string]any{"code": code}})
+		})
+	}
+
+	done.Wait()
+	qt.Check(t, qt.IsTrue((errs[0] == nil) != (errs[1] == nil)))
+
+	enrolled, err := store.List(ctx, "u1")
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.HasLen(enrolled, 1))
 }

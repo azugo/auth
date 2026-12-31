@@ -33,7 +33,8 @@ type LoginMethod struct {
 }
 
 // LoginMethods returns the sign-in methods clientID permits right now: the password, then the
-// external providers and the passwordless authenticators of registries that can list them.
+// external providers and the passwordless authenticators of registries that can list them. A
+// third-party client is refused.
 func (a *Auth) LoginMethods(ctx context.Context, clientID string) ([]LoginMethod, error) {
 	cl, err := a.clients.GetClient(ctx, clientID)
 	if errors.Is(err, client.ErrNotFound) {
@@ -42,6 +43,10 @@ func (a *Auth) LoginMethods(ctx context.Context, clientID string) ([]LoginMethod
 
 	if err != nil {
 		return nil, NewOAuthErrorFrom(err)
+	}
+
+	if cl.ThirdParty() {
+		return nil, NewOAuthErrorFrom(ErrThirdPartyClient)
 	}
 
 	var out []LoginMethod

@@ -245,3 +245,18 @@ func TestIdleDeadline(t *testing.T) {
 	qt.Check(t, qt.Equals(got.Deadline(), got.ExpiresAt))
 	qt.Check(t, qt.IsTrue(got.Valid()))
 }
+
+func TestMemoryStoreUpdateDoesNotReviveARevokedSession(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	qt.Assert(t, qt.IsNil(store.Create(ctx, &Session{ID: "s1", Status: StatusActive, ExpiresAt: time.Now().Add(time.Hour)})))
+
+	stale, err := store.Get(ctx, "s1")
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.IsNil(store.Revoke(ctx, "s1")))
+	qt.Check(t, qt.ErrorIs(store.Update(ctx, stale), ErrNotFound))
+
+	got, err := store.Get(ctx, "s1")
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.IsFalse(got.Valid()))
+}

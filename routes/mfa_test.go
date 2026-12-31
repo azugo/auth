@@ -250,7 +250,7 @@ func TestMFACallbackSettlesChallenge(t *testing.T) {
 	m, err := a.MFAMethods().Get(context.Background(), mfatest.DriverName)
 	qt.Assert(t, qt.IsNil(err))
 
-	id, _, err := m.BeginVerify(context.Background(), "u1")
+	id, _, err := m.BeginVerify(context.Background(), "u1", time.Time{})
 	qt.Assert(t, qt.IsNil(err))
 
 	tc := app.TestClient()

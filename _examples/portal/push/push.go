@@ -13,10 +13,10 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"log/slog"
 	"math/big"
+	"slices"
 	"sync"
 	"time"
 
@@ -46,7 +46,7 @@ type driver struct{}
 // vendor webhook, and without it no approval could ever arrive).
 func (driver) Open(store mfa.Store, cfg *contract.MFAMethodConfig) (mfa.Method, error) {
 	if cfg.Config["callback_secret"] == "" {
-		return nil, errors.New("push: callback_secret is required")
+		return nil, fmt.Errorf("push: callback_secret is required: %w", mfa.ErrNotConfigured)
 	}
 
 	return &method{
@@ -94,10 +94,14 @@ func (m *method) FinishEnroll(_ context.Context, _ string, _ []byte, response ma
 // BeginVerify opens a pending challenge, delivered to every enrolled device, and returns the
 // transaction code for the client to display, so the user can match it against the one the
 // device shows.
-func (m *method) BeginVerify(ctx context.Context, userID string) (string, map[string]any, error) {
+func (m *method) BeginVerify(ctx context.Context, userID string, enrolledBefore time.Time) (string, map[string]any, error) {
 	devices, err := mfa.Enrolled(ctx, m.store, userID, m.name)
 	if err != nil {
 		return "", nil, err
+	}
+
+	if !enrolledBefore.IsZero() {
+		devices = slices.DeleteFunc(devices, func(d *mfa.Enrollment) bool { return !d.CreatedAt.Before(enrolledBefore) })
 	}
 
 	if len(devices) == 0 {

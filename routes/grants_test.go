@@ -272,3 +272,32 @@ func TestIntrospectEndpointRejectsMixedClientAuth(t *testing.T) {
 	qt.Assert(t, qt.IsNil(err))
 	qt.Check(t, qt.Equals(resp.StatusCode(), 400))
 }
+
+func TestAuthorizeEndpointReadsPromptAndRequest(t *testing.T) {
+	portal, web := grantsTestClients()
+	a := newTestAuth(t, session.NewMemoryStore(), portal, web)
+
+	app := newTestApp(t)
+	Bind(app, "/auth", a)
+
+	tc := app.TestClient()
+
+	for query, want := range map[string]string{
+		"prompt=none":                           "error=invalid_request",
+		"request=eyJ":                           "error=request_not_supported",
+		"request_uri=https%3A%2F%2Fweb.example": "error=request_uri_not_supported",
+	} {
+		resp, err := tc.Get("/auth/authorize?response_type=code&client_id=web" +
+			"&redirect_uri=" + url.QueryEscape("https://web.example/callback") +
+			"&code_challenge=" + pkceChallenge + "&code_challenge_method=S256&" + query)
+		qt.Assert(t, qt.IsNil(err))
+		qt.Check(t, qt.StringContains(string(resp.Header.Peek("Location")), want))
+		fasthttp.ReleaseResponse(resp)
+	}
+
+	// request_uri_parameter_supported defaults to true when left out.
+	resp, err := tc.Get("/auth/.well-known/openid-configuration")
+	defer fasthttp.ReleaseResponse(resp)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.StringContains(string(resp.Body()), `"request_uri_parameter_supported":false`))
+}

@@ -4,16 +4,16 @@ package passkey
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"strings"
+	"time"
 
 	"azugo.io/auth/authn"
 	"azugo.io/auth/contract"
+	"azugo.io/auth/internal/relyingparty"
 
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
@@ -24,7 +24,7 @@ import (
 const DriverName = "passkey"
 
 // Interaction is the interaction hint of a passkey: the client answers with the WebAuthn API.
-const Interaction = "webauthn"
+const Interaction = relyingparty.Interaction
 
 func init() {
 	authn.Register(DriverName, driver{})
@@ -41,35 +41,10 @@ func (driver) Open(store authn.Store, cfg *contract.AuthenticatorConfig) (authn.
 		return nil, errors.New("passkey: an AuthenticatorStore is required")
 	}
 
-	verification := protocol.UserVerificationRequirement(cmp.Or(cfg.Config["user_verification"], string(protocol.VerificationRequired)))
-
-	switch verification {
-	case protocol.VerificationRequired, protocol.VerificationPreferred, protocol.VerificationDiscouraged:
-	default:
-		return nil, fmt.Errorf("passkey: invalid user_verification %q", verification)
-	}
-
-	if cfg.Config["rp_id"] == "" {
-		return nil, errors.New("passkey: rp_id is required")
-	}
-
-	var origins []string
-
-	for origin := range strings.SplitSeq(cfg.Config["origins"], ",") {
-		if origin = strings.TrimSpace(origin); origin != "" {
-			origins = append(origins, origin)
-		}
-	}
-
-	web, err := webauthn.New(&webauthn.Config{
-		RPID:          cfg.Config["rp_id"],
-		RPDisplayName: cmp.Or(cfg.Config["rp_name"], cfg.Config["rp_id"]),
-		RPOrigins:     origins,
-		AuthenticatorSelection: protocol.AuthenticatorSelection{
-			RequireResidentKey: protocol.ResidentKeyRequired(),
-			ResidentKey:        protocol.ResidentKeyRequirementRequired,
-			UserVerification:   verification,
-		},
+	web, err := relyingparty.New(cfg.Config, protocol.AuthenticatorSelection{
+		RequireResidentKey: protocol.ResidentKeyRequired(),
+		ResidentKey:        protocol.ResidentKeyRequirementRequired,
+		UserVerification:   protocol.VerificationRequired,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("passkey: %w", err)
@@ -83,34 +58,18 @@ type authenticator struct {
 	store authn.Store
 }
 
-// user is the account of one ceremony with the credentials it may use.
-type user struct {
-	id          string
-	name        string
-	credentials []webauthn.Credential
-}
-
-// WebAuthnID is the user handle kept on the passkey: a digest, so it fits the 64-byte limit and
+// handle is the user handle kept on the passkey: a digest, so it fits the 64-byte limit and
 // carries no identifier.
-func (u *user) WebAuthnID() []byte {
-	sum := sha256.Sum256([]byte(u.id))
+func handle(userID string) []byte {
+	sum := sha256.Sum256([]byte(userID))
 
 	return sum[:]
 }
 
-func (u *user) WebAuthnName() string                       { return u.name }
-func (u *user) WebAuthnDisplayName() string                { return u.name }
-func (u *user) WebAuthnCredentials() []webauthn.Credential { return u.credentials }
-
 // challenge returns options as the client data and session as the kept state of a ceremony.
 func challenge(options any, session *webauthn.SessionData) (authn.Challenge, error) {
-	raw, err := json.Marshal(options)
+	data, err := relyingparty.ClientData(options)
 	if err != nil {
-		return authn.Challenge{}, err
-	}
-
-	var data map[string]any
-	if err := json.Unmarshal(raw, &data); err != nil {
 		return authn.Challenge{}, err
 	}
 
@@ -139,11 +98,18 @@ func (a *authenticator) Interaction() string {
 	return Interaction
 }
 
-// Begin opens an assertion challenge any enrolled passkey may answer.
-func (a *authenticator) Begin(context.Context, *authn.Flow) (authn.Challenge, error) {
+// Begin opens an assertion challenge any enrolled passkey may answer, offering the browser only
+// those of the flow's user when it is known.
+func (a *authenticator) Begin(ctx context.Context, flow *authn.Flow) (authn.Challenge, error) {
 	options, data, err := a.web.BeginDiscoverableLogin()
 	if err != nil {
 		return authn.Challenge{}, err
+	}
+
+	if flow.UserID != "" {
+		if options.Response.AllowedCredentials, err = a.descriptors(ctx, flow.UserID, flow.Method, flow.EnrolledBefore); err != nil {
+			return authn.Challenge{}, err
+		}
 	}
 
 	return challenge(options, data)
@@ -156,12 +122,7 @@ func (a *authenticator) Finish(ctx context.Context, flow *authn.Flow, state, res
 		return authn.Identity{}, err
 	}
 
-	raw, err := json.Marshal(response)
-	if err != nil {
-		return authn.Identity{}, authn.ErrVerificationFailed
-	}
-
-	parsed, err := protocol.ParseCredentialRequestResponseBytes(raw)
+	parsed, err := relyingparty.ParseAssertion(response)
 	if err != nil {
 		return authn.Identity{}, authn.ErrVerificationFailed
 	}
@@ -182,10 +143,10 @@ func (a *authenticator) Finish(ctx context.Context, flow *authn.Flow, state, res
 		return authn.Identity{}, fmt.Errorf("passkey: stored credential: %w", err)
 	}
 
-	owner := &user{id: stored.UserID, credentials: []webauthn.Credential{enrolled}}
+	owner := &relyingparty.User{Handle: handle(stored.UserID), Credentials: []webauthn.Credential{enrolled}}
 
 	// The passkey named its owner, so the identifier-less ceremony is verified as theirs.
-	data.UserID = owner.WebAuthnID()
+	data.UserID = owner.Handle
 
 	verified, err := a.web.ValidateLogin(owner, data, parsed)
 	if err != nil {
@@ -212,22 +173,37 @@ func (a *authenticator) Finish(ctx context.Context, flow *authn.Flow, state, res
 	return authn.Identity{UserID: stored.UserID, CredentialID: id}, nil
 }
 
-// BeginEnroll opens a creation challenge for the account, excluding its enrolled passkeys.
-func (a *authenticator) BeginEnroll(ctx context.Context, e *authn.Enrollment) (authn.Challenge, error) {
-	enrolled, err := authn.Enrolled(ctx, a.store, e.User.ID, e.Method)
+// descriptors lists the passkeys userID enrolled under method before enrolledBefore, or all when it
+// is zero.
+func (a *authenticator) descriptors(ctx context.Context, userID, method string, enrolledBefore time.Time) ([]protocol.CredentialDescriptor, error) {
+	enrolled, err := authn.Enrolled(ctx, a.store, userID, method)
 	if err != nil {
-		return authn.Challenge{}, err
+		return nil, err
 	}
 
-	exclusions := make([]protocol.CredentialDescriptor, 0, len(enrolled))
+	out := make([]protocol.CredentialDescriptor, 0, len(enrolled))
 
 	for _, c := range enrolled {
-		var cred webauthn.Credential
-		if err := json.Unmarshal(c.Secret, &cred); err != nil {
-			return authn.Challenge{}, fmt.Errorf("passkey: stored credential: %w", err)
+		if !enrolledBefore.IsZero() && !c.CreatedAt.Before(enrolledBefore) {
+			continue
 		}
 
-		exclusions = append(exclusions, cred.Descriptor())
+		var cred webauthn.Credential
+		if err := json.Unmarshal(c.Secret, &cred); err != nil {
+			return nil, fmt.Errorf("passkey: stored credential: %w", err)
+		}
+
+		out = append(out, cred.Descriptor())
+	}
+
+	return out, nil
+}
+
+// BeginEnroll opens a creation challenge for the account, excluding its enrolled passkeys.
+func (a *authenticator) BeginEnroll(ctx context.Context, e *authn.Enrollment) (authn.Challenge, error) {
+	exclusions, err := a.descriptors(ctx, e.User.ID, e.Method, time.Time{})
+	if err != nil {
+		return authn.Challenge{}, err
 	}
 
 	options, data, err := a.web.BeginRegistration(account(e), webauthn.WithExclusions(exclusions))
@@ -245,12 +221,7 @@ func (a *authenticator) FinishEnroll(_ context.Context, e *authn.Enrollment, sta
 		return nil, err
 	}
 
-	raw, err := json.Marshal(response)
-	if err != nil {
-		return nil, authn.ErrVerificationFailed
-	}
-
-	parsed, err := protocol.ParseCredentialCreationResponseBytes(raw)
+	parsed, err := relyingparty.ParseAttestation(response)
 	if err != nil {
 		return nil, authn.ErrVerificationFailed
 	}
@@ -268,12 +239,7 @@ func (a *authenticator) FinishEnroll(_ context.Context, e *authn.Enrollment, sta
 	return &authn.Credential{ID: base64.RawURLEncoding.EncodeToString(created.ID), Secret: secret}, nil
 }
 
-// account is the WebAuthn user of an enrollment, named by its email address when it has one.
-func account(e *authn.Enrollment) *user {
-	name := cmp.Or(e.User.Name, e.User.ID)
-	if c, ok := e.User.PreferredContact(contract.ChannelEmail); ok {
-		name = c.Address
-	}
-
-	return &user{id: e.User.ID, name: name}
+// account is the WebAuthn user of an enrollment.
+func account(e *authn.Enrollment) *relyingparty.User {
+	return &relyingparty.User{Handle: handle(e.User.ID), Name: relyingparty.AccountName(e.User.ID, e.User)}
 }

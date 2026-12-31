@@ -48,6 +48,9 @@ var (
 	// ErrUnmetAuthenticationRequirements is returned when an essential acr request or the
 	// client's MinACR floor cannot be satisfied.
 	ErrUnmetAuthenticationRequirements = errors.New("unmet authentication requirements")
+	// ErrThirdPartyClient is returned where a third-party client would get a session or token
+	// without the user's consent.
+	ErrThirdPartyClient = errors.New("third-party client not allowed")
 	// ErrFirstPartyRequired is returned when an access token issued to another client is
 	// presented where only the session's own credential is accepted.
 	ErrFirstPartyRequired = errors.New("first-party credential required")
@@ -81,6 +84,9 @@ const (
 	ErrCodeInvalidScope                    ErrorCode = "invalid_scope"
 	ErrCodeSlowDown                        ErrorCode = "slow_down"
 	ErrCodeInsufficientUserAuthentication  ErrorCode = "insufficient_user_authentication"
+	ErrCodeConsentRequired                 ErrorCode = "consent_required"
+	ErrCodeRequestNotSupported             ErrorCode = "request_not_supported"
+	ErrCodeRequestURINotSupported          ErrorCode = "request_uri_not_supported"
 )
 
 var (
@@ -234,6 +240,8 @@ func NewOAuthErrorFrom(err error) error {
 		return newOAuthErrorWrapped(http.StatusForbidden, ErrCodeUnmetAuthenticationRequirements, "authentication requirements not met", err)
 	case errors.Is(err, ErrPasswordChangeRequired):
 		return newOAuthErrorWrapped(http.StatusForbidden, ErrCodeAccessDenied, "password change required", err)
+	case errors.Is(err, ErrThirdPartyClient):
+		return newOAuthErrorWrapped(http.StatusBadRequest, ErrCodeUnauthorizedClient, "client is not allowed to sign users in", err)
 	case errors.Is(err, ErrFirstPartyRequired):
 		return newOAuthErrorWrapped(http.StatusForbidden, ErrCodeInsufficientScope, "first-party credential required", err)
 	case errors.Is(err, ErrInvalidSelection):

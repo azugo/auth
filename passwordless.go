@@ -116,7 +116,7 @@ func (a *Auth) BeginPasswordless(ctx context.Context, in PasswordlessBeginReques
 		return PasswordlessBeginResult{}, NewOAuthErrorFrom(err)
 	}
 
-	if !cl.AuthMethodAllowed(in.Method) {
+	if !cl.SignInAllowed(in.Method) {
 		return PasswordlessBeginResult{}, NewOAuthError(http.StatusBadRequest, ErrCodeUnauthorizedClient, "client is not allowed to use this authentication method")
 	}
 
@@ -255,7 +255,7 @@ func (a *Auth) FinishPasswordless(ctx context.Context, in PasswordlessFinishRequ
 		return PasswordlessFinishResult{}, NewOAuthErrorFrom(err)
 	}
 
-	if !cl.AuthMethodAllowed(in.Method) {
+	if !cl.SignInAllowed(in.Method) {
 		return PasswordlessFinishResult{}, NewOAuthError(http.StatusBadRequest, ErrCodeUnauthorizedClient, "client is not allowed to use this authentication method")
 	}
 
@@ -339,18 +339,13 @@ func (a *Auth) FinishPasswordless(ctx context.Context, in PasswordlessFinishRequ
 		}
 	}
 
-	amr := []string{st.Method}
-	if r, ok := authenticator.(authn.Referencer); ok {
-		amr = r.AMR()
-	}
-
 	sess := &session.Session{
 		UserID:        info.ID,
 		ClientID:      cl.ID,
 		Scope:         clientScope(cl, info.Scope),
 		Authenticator: st.Method,
 		CredentialID:  identity.CredentialID,
-		AMR:           mergeAMR(amr, info.AMR),
+		AMR:           mergeAMR(authn.MethodAMR(st.Method, authenticator), info.AMR),
 	}
 
 	// A followed link is a browser navigation, so it gets the session cookie and a redirect,
@@ -367,11 +362,12 @@ func (a *Auth) FinishPasswordless(ctx context.Context, in PasswordlessFinishRequ
 		return PasswordlessFinishResult{}, err
 	}
 
-	// A removal that listed the sessions before this one existed could not revoke it.
+	// A removal that listed the sessions before this one existed could not revoke it. The check is a
+	// write, so it waits for a removal that is not committed yet.
 	if identity.CredentialID != "" && a.authnStore != nil {
-		if _, err := a.authnStore.Get(ctx, st.Method, identity.CredentialID); err != nil {
-			if rerr := a.sessions.Revoke(ctx, sess.ID); rerr != nil && !errors.Is(rerr, session.ErrNotFound) {
-				return PasswordlessFinishResult{}, NewOAuthErrorFrom(rerr)
+		if err := a.authnStore.Touch(ctx, st.Method, identity.CredentialID, time.Now()); err != nil {
+			if rerr := a.abandonSession(ctx, sess); rerr != nil {
+				return PasswordlessFinishResult{}, rerr
 			}
 
 			if !errors.Is(err, authn.ErrCredentialNotFound) {

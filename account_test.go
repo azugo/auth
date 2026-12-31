@@ -1308,3 +1308,39 @@ func TestResetUnstoredSendsNothing(t *testing.T) {
 	requestReset(t, a, "alice@example.com", "email")
 	users.awaitDelivery(t)
 }
+
+func TestThirdPartyClientCannotRegisterUsers(t *testing.T) {
+	cl := mfaClient(client.MFAPolicyDisabled)
+	cl.RegistrationPolicy = client.RegistrationPolicyRequireLogin
+	cl.TrustLevel = client.TrustLevelThirdParty
+
+	users := newAccountUsers()
+
+	a, err := New(newApp(t), validConfig(), users, session.NewMemoryStore(), client.NewMemoryRegistry(cl), PasswordResetRegistry(users.resetMethods()))
+	qt.Assert(t, qt.IsNil(err))
+
+	_, err = a.Register(context.Background(), RegisterRequest{Credentials: ClientCredentials{ClientID: "spa"}, Username: "new", Password: "correct horse"})
+	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeUnauthorizedClient))
+}
+
+func TestReclassifiedClientCannotFinishAPasswordReset(t *testing.T) {
+	cl := mfaClient(client.MFAPolicyDisabled)
+	a, users := newAccountTestAuth(t, cl)
+	old := loginAs(t, a, alice(""))
+	res := requestReset(t, a, "alice@example.com", "")
+	secret := users.awaitDelivery(t)
+	before := users.passwords["alice"]
+
+	registry, _ := a.Clients().(*client.MemoryRegistry)
+	cl.TrustLevel = client.TrustLevelThirdParty
+	registry.Add(cl)
+
+	_, err := confirmReset(a, res.Token, map[string]any{"token": secret}, "brandnew1")
+	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeUnauthorizedClient))
+
+	// Nothing was changed.
+	qt.Check(t, qt.Equals(users.passwords["alice"], before))
+
+	_, _, err = a.IntrospectToken(context.Background(), old.AccessToken)
+	qt.Check(t, qt.IsNil(err))
+}

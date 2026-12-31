@@ -114,7 +114,7 @@ func (a *Auth) BeginExternalLogin(ctx context.Context, in ExternalLoginRequest) 
 		return RedirectResult{}, NewOAuthErrorFrom(err)
 	}
 
-	if !cl.AuthMethodAllowed(in.Provider) {
+	if !cl.SignInAllowed(in.Provider) {
 		return RedirectResult{}, NewOAuthError(http.StatusBadRequest, ErrCodeUnauthorizedClient, "client is not allowed to use this authentication method")
 	}
 
@@ -273,6 +273,10 @@ func (a *Auth) ExternalCallback(ctx context.Context, in ExternalCallbackRequest)
 	}
 
 	if st.Kind == extKindLink {
+		if err := a.refuseThirdParty(ctx, st.ClientID); err != nil {
+			return ExternalCallbackResult{}, err
+		}
+
 		link, err := a.linkExternalIdentity(ctx, st.UserID, in.Provider, info, in.IP)
 		if err != nil {
 			return ExternalCallbackResult{}, err
@@ -289,6 +293,10 @@ func (a *Auth) ExternalCallback(ctx context.Context, in ExternalCallbackRequest)
 	cl, err := a.clients.GetClient(ctx, st.ClientID)
 	if err != nil {
 		return ExternalCallbackResult{}, NewOAuthErrorFrom(err)
+	}
+
+	if !cl.SignInAllowed(in.Provider) {
+		return ExternalCallbackResult{}, NewOAuthError(http.StatusBadRequest, ErrCodeUnauthorizedClient, "client is not allowed to use this authentication method")
 	}
 
 	info, err = a.resolveExternalUser(ctx, cl, in.Provider, info, in.IP)

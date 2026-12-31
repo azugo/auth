@@ -190,7 +190,7 @@ func (a *Auth) RequestPasswordReset(ctx context.Context, in PasswordResetRequest
 	}
 
 	// The confirmation signs the user in like a password login.
-	if !cl.GrantTypeAllowed(client.GrantTypePassword) || !cl.AuthMethodAllowed(client.AuthMethodPassword) {
+	if !cl.GrantTypeAllowed(client.GrantTypePassword) || !cl.SignInAllowed(client.AuthMethodPassword) {
 		return PasswordResetResult{}, NewOAuthError(http.StatusBadRequest, ErrCodeUnauthorizedClient, "client is not allowed to use the password grant")
 	}
 
@@ -280,6 +280,10 @@ func (a *Auth) resetRequest(ctx context.Context, tok string) (*reset.Request, *c
 	cl, err := a.clients.GetClient(ctx, req.ClientID)
 	if err != nil {
 		return nil, nil, NewOAuthErrorFrom(err)
+	}
+
+	if cl.ThirdParty() {
+		return nil, nil, NewOAuthErrorFrom(ErrThirdPartyClient)
 	}
 
 	return req, cl, nil
@@ -567,7 +571,7 @@ func (a *Auth) DeliverPasswordReset(ctx context.Context, in PasswordResetDeliver
 		return "", NewOAuthErrorFrom(client.ErrNotFound)
 	}
 
-	if !cl.GrantTypeAllowed(client.GrantTypePassword) || !cl.AuthMethodAllowed(client.AuthMethodPassword) {
+	if !cl.GrantTypeAllowed(client.GrantTypePassword) || !cl.SignInAllowed(client.AuthMethodPassword) {
 		return "", NewOAuthError(http.StatusBadRequest, ErrCodeUnauthorizedClient, "client is not allowed to use the password grant")
 	}
 

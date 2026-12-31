@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -40,6 +41,12 @@ func clone(s *Session) *Session {
 	c.DPoPJKT = strings.Clone(s.DPoPJKT)
 	c.AMR = cloneStrings(s.AMR)
 	c.AuthMethods = cloneStrings(s.AuthMethods)
+	c.ReauthEnrollmentIDs = cloneStrings(s.ReauthEnrollmentIDs)
+	c.ReauthCredentials = slices.Clone(s.ReauthCredentials)
+
+	for i, ref := range c.ReauthCredentials {
+		c.ReauthCredentials[i] = CredentialRef{Method: strings.Clone(ref.Method), ID: strings.Clone(ref.ID)}
+	}
 
 	if s.Context != nil {
 		c.Context = make(map[string]any, len(s.Context))
@@ -127,7 +134,7 @@ func (m *memoryStore) Update(_ context.Context, s *Session) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if _, ok := m.sessions[s.ID]; !ok {
+	if stored, ok := m.sessions[s.ID]; !ok || stored.RevokedAt != nil {
 		return ErrNotFound
 	}
 

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"azugo.io/auth/authn"
 	"azugo.io/auth/client"
 	"azugo.io/auth/contract"
 	"azugo.io/auth/event"
@@ -1119,4 +1120,61 @@ func TestExternalCallbackRefusesUnregisteredIdentity(t *testing.T) {
 	_, err := a.ExternalCallback(context.Background(), ExternalCallbackRequest{Provider: "corp", State: state, Binding: binding, Code: "code-1", BaseURL: "https://app.example"})
 	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeAccessDenied))
 	qt.Check(t, qt.HasLen(created, 0))
+}
+
+func TestReclassifiedClientCannotChangeTheAccount(t *testing.T) {
+	ctx := context.Background()
+	cl := extPortalClient()
+	cl.GrantTypes = []string{client.GrantTypePassword}
+	links := provider.NewMemoryIdentityStore()
+	a := newExternalTestAuth(t, []contract.ExternalProviderConfig{extProviderEntry("corp", "fake")}, nil, cl, IdentityStore(links),
+		AuthenticatorStore(authn.NewMemoryStore()), StepUp(requireFor("none", NoStepUp)))
+
+	login, err := a.Login(ctx, LoginRequest{Credentials: ClientCredentials{ClientID: "portal"}, Username: "alice", Password: "secret123"})
+	qt.Assert(t, qt.IsNil(err))
+
+	tok := login.Cookie.Value
+
+	started, err := a.BeginExternalLink(ctx, ExternalLinkRequest{Provider: "corp", Token: tok})
+	qt.Assert(t, qt.IsNil(err))
+
+	third := *cl
+	third.TrustLevel = client.TrustLevelThirdParty
+
+	registry, _ := a.Clients().(*client.MemoryRegistry)
+	registry.Add(&third)
+
+	_, err = a.BeginExternalLink(ctx, ExternalLinkRequest{Provider: "corp", Token: tok})
+	qt.Check(t, qt.ErrorIs(err, ErrThirdPartyClient))
+
+	u, _ := url.Parse(started.Redirect)
+	_, err = a.ExternalCallback(ctx, ExternalCallbackRequest{Provider: "corp", State: u.Query().Get("state"), Binding: started.Cookie.Value, Code: "c1"})
+	qt.Check(t, qt.ErrorIs(err, ErrThirdPartyClient))
+
+	linked, _, err := links.List(ctx, "u1", "", nil)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.HasLen(linked, 0))
+
+	_, err = a.BeginPasswordlessEnroll(ctx, PasswordlessEnrollRequest{Token: tok, Method: "corp"})
+	qt.Check(t, qt.ErrorIs(err, ErrThirdPartyClient))
+
+	_, _, err = a.IntrospectFirstParty(ctx, tok)
+	qt.Check(t, qt.ErrorIs(err, ErrThirdPartyClient))
+
+	for _, action := range []string{ActionUpdateProfile, ActionUnlinkIdentity, ActionRevokeAuthenticator, "account.delete"} {
+		_, err = a.RequireStepUp(ctx, tok, action)
+		qt.Check(t, qt.ErrorIs(err, ErrThirdPartyClient), qt.Commentf("%s", action))
+	}
+
+	// Access can still be given up.
+	for _, action := range []string{ActionRevokeSession, ActionRevokeAPIKey} {
+		_, err = a.RequireStepUp(ctx, tok, action)
+		qt.Check(t, qt.IsNil(err), qt.Commentf("%s", action))
+	}
+
+	_, err = a.Logout(ctx, LogoutRequest{Token: tok})
+	qt.Assert(t, qt.IsNil(err))
+
+	_, _, err = a.IntrospectToken(ctx, tok)
+	qt.Check(t, qt.IsNotNil(err))
 }

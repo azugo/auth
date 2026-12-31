@@ -20,10 +20,22 @@ import (
 	"azugo.io/auth/token"
 
 	"azugo.io/core/http"
+	"go.uber.org/zap"
 )
 
 // tokenTypeBearer is the RFC 6750 token_type value.
 const tokenTypeBearer = "Bearer"
+
+// Values of the OIDC prompt parameter.
+const (
+	promptNone          = "none"
+	promptLogin         = "login"
+	promptConsent       = "consent"
+	promptSelectAccount = "select_account"
+)
+
+// promptLoginWindow is how long after a login the return to GET /authorize meets prompt=login.
+const promptLoginWindow = time.Minute
 
 // AuthorizeRequest carries an OIDC authorization request (GET /authorize, response_type=code).
 type AuthorizeRequest struct {
@@ -39,6 +51,11 @@ type AuthorizeRequest struct {
 	CodeChallengeMethod string
 	// MaxAge is the raw max_age parameter: the most seconds since the user last authenticated.
 	MaxAge string
+	// Prompt is the space-delimited prompt parameter.
+	Prompt string
+	// Request and RequestURI are the request object parameters, refused as unsupported.
+	Request    string
+	RequestURI string
 	// DPoPJKT is the dpop_jkt parameter binding the code to a DPoP key (RFC 9449 §10).
 	DPoPJKT string
 	// SessionToken is the presented session cookie establishing the user's identity.
@@ -63,6 +80,14 @@ func (a *Auth) Authorize(ctx context.Context, in AuthorizeRequest) (AuthorizeRes
 	}
 
 	// The redirect_uri is validated - protocol errors from here on redirect back to it.
+	if in.Request != "" {
+		return authorizeErrorRedirect(in, ErrCodeRequestNotSupported, "request objects are not supported"), nil
+	}
+
+	if in.RequestURI != "" {
+		return authorizeErrorRedirect(in, ErrCodeRequestURINotSupported, "request objects are not supported"), nil
+	}
+
 	if in.ResponseType != "code" {
 		return authorizeErrorRedirect(in, ErrCodeUnsupportedResponseType, "only response_type=code is supported"), nil
 	}
@@ -99,13 +124,52 @@ func (a *Auth) Authorize(ctx context.Context, in AuthorizeRequest) (AuthorizeRes
 		}
 	}
 
-	info, sess, claims, err := a.introspect(ctx, in.SessionToken)
-	if err != nil || claims.Type != token.TypeSessionCookie {
-		return AuthorizeResult{}, NewOAuthErrorFrom(ErrLoginRequired)
+	prompts := strings.Fields(in.Prompt)
+	silent := slices.Contains(prompts, promptNone)
+
+	if slices.ContainsFunc(prompts, func(p string) bool {
+		return !slices.Contains([]string{promptNone, promptLogin, promptConsent, promptSelectAccount}, p)
+	}) {
+		return authorizeErrorRedirect(in, ErrCodeInvalidRequest, "unsupported prompt value"), nil
 	}
 
+	if silent && len(prompts) > 1 {
+		return authorizeErrorRedirect(in, ErrCodeInvalidRequest, "prompt=none cannot be combined with other values"), nil
+	}
+
+	if silent && !cl.AllowNoPrompt {
+		return authorizeErrorRedirect(in, ErrCodeInvalidRequest, "client is not allowed to use prompt=none"), nil
+	}
+
+	info, sess, claims, err := a.introspect(ctx, in.SessionToken)
+
+	// A session that could not be looked up is not a signed-out user, but one whose user could not
+	// be loaded may still sign in as another.
+	if oe, ok := errors.AsType[*OAuthError](err); err != nil && (!ok || oe.StatusCode() != http.StatusUnauthorized) {
+		if silent || sess == nil {
+			return a.authorizeFailure(ctx, in, silent, err)
+		}
+
+		a.Log(ctx).Error("failed to load the user of a session", zap.String("user.id", sess.UserID), zap.Error(err))
+	}
+
+	authenticated := err == nil && claims.Type == token.TypeSessionCookie
+
 	// An authentication older than max_age needs a fresh login, with ClockSkew covering the login itself.
-	if in.MaxAge != "" && time.Since(sess.AuthenticatedAt()) > time.Duration(maxAge)*time.Second+a.config.ClockSkew {
+	if authenticated && in.MaxAge != "" && time.Since(sess.AuthenticatedAt()) > time.Duration(maxAge)*time.Second+a.config.ClockSkew {
+		authenticated = false
+	}
+
+	// A forced login is met by one just completed, steps included; picking an account takes a login too.
+	if authenticated && (slices.Contains(prompts, promptLogin) || slices.Contains(prompts, promptSelectAccount)) && time.Since(sess.AuthenticatedAt()) > promptLoginWindow && time.Since(sess.LoggedInAt) > promptLoginWindow {
+		authenticated = false
+	}
+
+	if !authenticated {
+		if silent {
+			return authorizeErrorRedirect(in, ErrCodeLoginRequired, "the user must sign in"), nil
+		}
+
 		return AuthorizeResult{}, NewOAuthErrorFrom(ErrLoginRequired)
 	}
 
@@ -117,7 +181,7 @@ func (a *Auth) Authorize(ctx context.Context, in AuthorizeRequest) (AuthorizeRes
 	if (cl.MFAPolicy == client.MFAPolicyRequired || cl.MFAPolicy == client.MFAPolicyOptional) && !sess.AuthenticatedMFA() {
 		_, available, err := a.mfaMethodSets(ctx, sess.UserID, cl, nil)
 		if err != nil {
-			return AuthorizeResult{}, NewOAuthErrorFrom(err)
+			return a.authorizeFailure(ctx, in, silent, err)
 		}
 
 		if cl.MFAPolicy == client.MFAPolicyRequired || len(available) > 0 {
@@ -136,9 +200,13 @@ func (a *Auth) Authorize(ctx context.Context, in AuthorizeRequest) (AuthorizeRes
 		return authorizeErrorRedirect(in, ErrCodeInvalidScope, "requested scope exceeds the granted scope"), nil
 	}
 
+	if cl.ThirdParty() {
+		return authorizeErrorRedirect(in, ErrCodeConsentRequired, "the user has not consented to the client"), nil
+	}
+
 	val, err := newJTI()
 	if err != nil {
-		return AuthorizeResult{}, NewOAuthErrorFrom(err)
+		return a.authorizeFailure(ctx, in, silent, err)
 	}
 
 	rec := &code.AuthorizationCode{
@@ -158,7 +226,7 @@ func (a *Auth) Authorize(ctx context.Context, in AuthorizeRequest) (AuthorizeRes
 	}
 
 	if err := a.codes.Save(ctx, rec); err != nil {
-		return AuthorizeResult{}, NewOAuthErrorFrom(err)
+		return a.authorizeFailure(ctx, in, silent, err)
 	}
 
 	return AuthorizeResult{
@@ -167,6 +235,18 @@ func (a *Auth) Authorize(ctx context.Context, in AuthorizeRequest) (AuthorizeRes
 			"state": {in.State},
 		}),
 	}, nil
+}
+
+// authorizeFailure answers a failed backend: a silent request has no page to show it on, so its
+// client is told instead.
+func (a *Auth) authorizeFailure(ctx context.Context, in AuthorizeRequest, silent bool, err error) (AuthorizeResult, error) {
+	if !silent {
+		return AuthorizeResult{}, NewOAuthErrorFrom(err)
+	}
+
+	a.Log(ctx).Error("silent authorization failed", zap.Error(err))
+
+	return authorizeErrorRedirect(in, ErrCodeServerError, "the request could not be processed"), nil
 }
 
 // TokenResult is the RFC 6749 §5.1 access token response for the authorization_code and
@@ -243,6 +323,10 @@ func (a *Auth) AuthorizationCodeGrant(ctx context.Context, in AuthorizationCodeG
 
 	if rec.ClientID != cl.ID {
 		return TokenResult{}, NewOAuthError(http.StatusBadRequest, ErrCodeInvalidGrant, "invalid authorization code")
+	}
+
+	if cl.ThirdParty() {
+		return TokenResult{}, NewOAuthErrorFrom(ErrThirdPartyClient)
 	}
 
 	if in.RedirectURI != rec.RedirectURI {

@@ -56,6 +56,18 @@ func (h *Handler) authorizeCode(ctx *azugo.Context) {
 		req.MaxAge = *v
 	}
 
+	if v := ctx.Query.StringOptional("prompt"); v != nil {
+		req.Prompt = *v
+	}
+
+	if v := ctx.Query.StringOptional("request"); v != nil {
+		req.Request = *v
+	}
+
+	if v := ctx.Query.StringOptional("request_uri"); v != nil {
+		req.RequestURI = *v
+	}
+
 	if v := ctx.Query.StringOptional("dpop_jkt"); v != nil {
 		req.DPoPJKT = *v
 	}

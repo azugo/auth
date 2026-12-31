@@ -89,6 +89,16 @@ func (p RegistrationPolicy) AllowsRegistration() bool {
 	return p == RegistrationPolicyRequireLogin || p == RegistrationPolicySignIn
 }
 
+// TrustLevel declares how much the deployment trusts a client.
+type TrustLevel string
+
+// TrustLevel values.
+const (
+	TrustLevelFirstParty TrustLevel = ""            // your own app; no consent (default)
+	TrustLevelTrusted    TrustLevel = "trusted"     // a server-side client you operate; no consent
+	TrustLevelThirdParty TrustLevel = "third_party" // a client you do not control; users must consent to it
+)
+
 // Client is the registered OAuth client metadata.
 type Client struct {
 	ID           string
@@ -98,9 +108,9 @@ type Client struct {
 	GrantTypes   []string
 	Scopes       []string
 	RedirectURIs []string
+	TrustLevel   TrustLevel
 	Public       bool // true = public client; no client secret required
-	// AllowNoPrompt permits prompt=none (silent re-auth).
-	// TODO: not implemented yet.
+	// AllowNoPrompt permits prompt=none (silent re-auth) at GET /authorize.
 	AllowNoPrompt bool
 	RequirePKCE   bool // true for public clients
 	DPoPPolicy    DPoPPolicy
@@ -141,6 +151,17 @@ type Client struct {
 // client.
 func (c *Client) AuthMethodAllowed(method string) bool {
 	return len(c.AllowedAuthMethods) == 0 || slices.Contains(c.AllowedAuthMethods, method)
+}
+
+// ThirdParty reports whether users must consent to the client; an unknown trust level fails closed.
+func (c *Client) ThirdParty() bool {
+	return c.TrustLevel != TrustLevelFirstParty && c.TrustLevel != TrustLevelTrusted
+}
+
+// SignInAllowed reports whether the client may sign users in itself with method; a third-party
+// client gets its users only through GET /authorize.
+func (c *Client) SignInAllowed(method string) bool {
+	return !c.ThirdParty() && c.AuthMethodAllowed(method)
 }
 
 // GrantTypeAllowed returns true when grantType is one of this client's registered GrantTypes.

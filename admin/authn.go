@@ -25,7 +25,7 @@ func (op *Operator) ListCredentials(ctx context.Context, userID string) ([]auth.
 }
 
 // RevokeCredential removes userID's passwordless credential id of method and revokes the
-// sessions that signed in with it.
+// sessions that signed in or last re-authenticated with it.
 func (op *Operator) RevokeCredential(ctx context.Context, userID, method, id string) error {
 	var sessions []*session.Session
 

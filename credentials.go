@@ -298,7 +298,7 @@ func (a *Auth) RenamePasswordlessCredential(ctx context.Context, tok, method, id
 }
 
 // RevokePasswordlessCredential removes the caller's credential id of method and revokes the
-// caller's other sessions that signed in with it.
+// caller's other sessions that signed in or last re-authenticated with it.
 func (a *Auth) RevokePasswordlessCredential(ctx context.Context, tok, method, id string) error {
 	info, sess, _, err := a.credentialSession(ctx, tok)
 	if err != nil {
@@ -331,9 +331,9 @@ func (a *Auth) RevokePasswordlessCredential(ctx context.Context, tok, method, id
 }
 
 // RevokeCredential removes userID's credential id of method and revokes the valid sessions but
-// keepSessionID that signed in with it, inside the caller's transaction unit. It returns the
-// authn.revoked event and the revoked sessions, which the caller passes to DropFederatedHints
-// once the unit has succeeded; authn.ErrCredentialNotFound when nothing matched.
+// keepSessionID that signed in or last re-authenticated with it, inside the caller's transaction
+// unit. It returns the authn.revoked event and the revoked sessions, which the caller passes to
+// DropFederatedHints once the unit has succeeded; authn.ErrCredentialNotFound when nothing matched.
 func (a *Auth) RevokeCredential(ctx context.Context, userID, keepSessionID, method, id string) ([]event.Event, []*session.Session, error) {
 	if a.authnStore == nil {
 		return nil, nil, ErrNotSupported
@@ -387,21 +387,9 @@ func (a *Auth) revokeCredentials(ctx context.Context, userID, keepSessionID stri
 	var revoked []*session.Session
 
 	for _, s := range all {
-		if s.ID == keepSessionID || !s.Valid() || s.CredentialID == "" {
-			continue
-		}
-
-		matched := false
-
-		for _, c := range removed {
-			if c.ID == s.CredentialID && c.Method == s.Authenticator {
-				matched = true
-
-				break
-			}
-		}
-
-		if !matched {
+		if s.ID == keepSessionID || !s.Valid() || !slices.ContainsFunc(removed, func(c *authn.Credential) bool {
+			return (c.ID == s.CredentialID && c.Method == s.Authenticator) || slices.Contains(s.ReauthCredentials, session.CredentialRef{Method: c.Method, ID: c.ID})
+		}) {
 			continue
 		}
 

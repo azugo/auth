@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"sync"
+	"time"
 
 	"azugo.io/auth/contract"
 	"azugo.io/auth/mfa"
@@ -63,7 +64,7 @@ func (m *method) FinishEnroll(_ context.Context, _ string, _ []byte, response ma
 	return []byte(device), nil
 }
 
-func (m *method) BeginVerify(ctx context.Context, userID string) (string, map[string]any, error) {
+func (m *method) BeginVerify(ctx context.Context, userID string, _ time.Time) (string, map[string]any, error) {
 	enrolled, err := mfa.Enrolled(ctx, m.store, userID, m.name)
 	if err != nil {
 		return "", nil, err

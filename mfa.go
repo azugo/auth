@@ -1,8 +1,10 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -178,9 +180,6 @@ func (a *Auth) VerifyMFA(ctx context.Context, in MFAStepRequest) (LoginResult, e
 // settleMFA applies a verification outcome to the pending session.
 func (a *Auth) settleMFA(ctx context.Context, sc *stepContext, m mfa.Method, v mfa.Verification, keys []string, in MFAStepRequest) (LoginResult, error) {
 	detail := map[string]any{"method": sc.state.Method}
-	if v.EnrollmentID != "" {
-		detail["enrollment_id"] = v.EnrollmentID
-	}
 
 	result, err := a.settleFactor(ctx, sc.sess.UserID, sc.client.ID, in.IP, v, keys, detail)
 	if err != nil {
@@ -205,13 +204,74 @@ func (a *Auth) settleMFA(ctx context.Context, sc *stepContext, m mfa.Method, v m
 	sc.sess.AuthACR = a.authACR(primaryMethod(sc.sess), sc.sess.AMR, sc.sess.MFAMethod)
 	sc.sess.AuthMFA = true
 
-	return a.advanceSession(ctx, sc, in.ReturnTo, in.BaseURL, in.MountPath)
+	res, err := a.advanceSession(ctx, sc, in.ReturnTo, in.BaseURL, in.MountPath)
+	if err != nil || v.EnrollmentID == "" {
+		return res, err
+	}
+
+	if err := a.confirmFactor(ctx, sc, v.EnrollmentID, nil, in.IP, detail); err != nil {
+		return LoginResult{}, err
+	}
+
+	return res, nil
+}
+
+// confirmFactor checks that the enrollment is still there once the session that relies on it is
+// stored, as a removal that listed the sessions earlier could not match this one. The check is a
+// write, so it waits for a removal that is not committed yet. The session ends when the factor is
+// gone; when the store gives no answer it goes back to before, or ends without one.
+func (a *Auth) confirmFactor(ctx context.Context, sc *stepContext, enrollmentID string, before *session.Session, ip string, detail map[string]any) error {
+	err := a.mfaStore.Touch(ctx, sc.sess.UserID, enrollmentID, time.Now())
+	if err == nil {
+		return nil
+	}
+
+	removed := errors.Is(err, mfa.ErrNotEnrolled)
+
+	if !removed && before != nil && a.sessions.Update(ctx, before) == nil {
+		return NewOAuthErrorFrom(err)
+	}
+
+	if err := a.abandonSession(ctx, sc.sess); err != nil {
+		return err
+	}
+
+	if !removed {
+		return NewOAuthErrorFrom(err)
+	}
+
+	// An event already emitted may still hold detail.
+	detail = maps.Clone(detail)
+	detail["reason"] = "factor removed"
+	a.Emit(ctx, event.Event{Type: event.TypeMFAFailure, UserID: sc.sess.UserID, ClientID: sc.client.ID, IP: ip, Detail: detail})
+
+	return NewOAuthError(http.StatusBadRequest, ErrCodeInvalidGrant, "mfa verification failed")
 }
 
 // settleFactor settles the throttle on keys for a verification of userID's factor: a pending one
 // is refunded, a denied one counted and reported, and an approved one releases the user's MFA
-// limits and touches the enrollment that answered.
+// limits and touches the enrollment that answered. It adds what v knows to detail.
 func (a *Auth) settleFactor(ctx context.Context, userID, clientID, ip string, v mfa.Verification, keys []string, detail map[string]any) (mfa.VerifyResult, error) {
+	var touchErr error
+
+	if v.Result == mfa.VerifyApproved && v.EnrollmentID != "" {
+		touchErr = a.mfaStore.Touch(ctx, userID, v.EnrollmentID, time.Now())
+	}
+
+	// The factor was removed while it was being verified.
+	if errors.Is(touchErr, mfa.ErrNotEnrolled) {
+		v.Result = mfa.VerifyDenied
+		v.Reason = "factor removed"
+	}
+
+	if v.EnrollmentID != "" {
+		detail["enrollment_id"] = v.EnrollmentID
+	}
+
+	if v.Reason != "" {
+		detail["reason"] = v.Reason
+	}
+
 	switch v.Result {
 	case mfa.VerifyPending:
 		a.refundThrottle(ctx, keys)
@@ -232,10 +292,8 @@ func (a *Auth) settleFactor(ctx context.Context, userID, clientID, ip string, v 
 	a.passThrottle(ctx, keys, "mfa:"+userID)
 	a.resetThrottle(ctx, []string{"mfa-open:" + userID})
 
-	if v.EnrollmentID != "" {
-		if err := a.mfaStore.Touch(ctx, userID, v.EnrollmentID, time.Now()); err != nil && !errors.Is(err, mfa.ErrNotEnrolled) {
-			return "", NewOAuthErrorFrom(err)
-		}
+	if touchErr != nil {
+		return "", NewOAuthErrorFrom(touchErr)
 	}
 
 	return v.Result, nil
@@ -357,9 +415,14 @@ func (a *Auth) mfaVerified(sess *session.Session) bool {
 		return true
 	}
 
-	lvl := a.acrLevel(sess.ACR)
+	return a.amrSatisfiesMFA(sess.ACR, sess.AMR)
+}
 
-	return lvl != nil && intersects(sess.AMR, lvl.MFASatisfiedByAMR)
+// amrSatisfiesMFA reports whether the level acr accepts one of amr in place of a second factor.
+func (a *Auth) amrSatisfiesMFA(acr string, amr []string) bool {
+	lvl := a.acrLevel(acr)
+
+	return lvl != nil && intersects(amr, lvl.MFASatisfiedByAMR)
 }
 
 // enrollSession resolves an enrollment token to an active or pending_mfa_setup session and
@@ -374,7 +437,7 @@ func (a *Auth) enrollSession(ctx context.Context, tok, method string) (*stepCont
 		return nil, nil, err
 	}
 
-	enrolled, err := mfa.EnrolledMethods(ctx, a.mfaStore, sc.sess.UserID)
+	enrolled, err := a.configuredEnrollments(ctx, sc.sess.UserID)
 	if err != nil {
 		return nil, nil, NewOAuthErrorFrom(err)
 	}
@@ -421,12 +484,12 @@ func (a *Auth) BeginMFAEnroll(ctx context.Context, in MFAEnrollRequest) (map[str
 	}
 
 	if mfa.MethodBackup(m) {
-		enrolled, err := mfa.EnrolledMethods(ctx, a.mfaStore, sc.sess.UserID)
+		f, err := a.userFactors(ctx, sc.sess.UserID)
 		if err != nil {
 			return nil, NewOAuthErrorFrom(err)
 		}
 
-		primary, err := a.primaryMethods(ctx, enrolled)
+		primary, err := a.primaryMethods(ctx, f.enrolled)
 		if err != nil {
 			return nil, NewOAuthErrorFrom(err)
 		}
@@ -523,6 +586,20 @@ func (a *Auth) FinishMFAEnroll(ctx context.Context, in MFAEnrollRequest) (MFAEnr
 		return MFAEnrollResult{}, NewOAuthErrorFrom(err)
 	}
 
+	// Only one request finishes an enrollment, and only the one it verified.
+	popped, err := a.enrollments.Pop(ctx, key)
+	if _, ok := errors.AsType[cache.KeyNotFoundError](err); ok || err == nil && (popped.SessionID != pending.SessionID || !bytes.Equal(popped.State, pending.State)) {
+		a.refundThrottle(ctx, keys)
+
+		return MFAEnrollResult{}, NewOAuthError(http.StatusBadRequest, ErrCodeInvalidRequest, "no mfa enrollment in progress")
+	}
+
+	if err != nil {
+		a.refundThrottle(ctx, keys)
+
+		return MFAEnrollResult{}, NewOAuthErrorFrom(err)
+	}
+
 	a.passThrottle(ctx, keys, identity)
 
 	id, err := newJTI()
@@ -550,7 +627,7 @@ func (a *Auth) FinishMFAEnroll(ctx context.Context, in MFAEnrollRequest) (MFAEnr
 		return MFAEnrollResult{}, NewOAuthErrorFrom(err)
 	}
 
-	_ = deleteSynced(ctx, a.enrollments, key)
+	before := *sc.sess
 
 	// The session proved it holds the new factor, which counts as passing one; a backup
 	// method proves nothing.
@@ -572,12 +649,24 @@ func (a *Auth) FinishMFAEnroll(ctx context.Context, in MFAEnrollRequest) (MFAEnr
 			return MFAEnrollResult{}, NewOAuthErrorFrom(err)
 		}
 
+		if sc.sess.MFAEnrollmentID == id {
+			if err := a.confirmFactor(ctx, sc, id, &before, in.IP, detail); err != nil {
+				return MFAEnrollResult{}, err
+			}
+		}
+
 		return MFAEnrollResult{EnrollmentID: id}, nil
 	}
 
 	login, err := a.advanceSession(ctx, sc, in.ReturnTo, in.BaseURL, in.MountPath)
 	if err != nil {
 		return MFAEnrollResult{}, err
+	}
+
+	if sc.sess.MFAEnrollmentID == id {
+		if err := a.confirmFactor(ctx, sc, id, nil, in.IP, detail); err != nil {
+			return MFAEnrollResult{}, err
+		}
 	}
 
 	return MFAEnrollResult{EnrollmentID: id, Login: &login}, nil

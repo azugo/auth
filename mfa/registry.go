@@ -2,6 +2,7 @@ package mfa
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -44,7 +45,13 @@ func (r *configRegistry) Get(_ context.Context, name string) (Method, error) {
 		return nil, err
 	}
 
-	return r.open(entry)
+	m, err := r.open(entry)
+	// A driver nobody configured is only available when it needs no configuration.
+	if errors.Is(err, ErrNotConfigured) && !r.configured(entry.Driver) {
+		return nil, ErrUnknownMethod
+	}
+
+	return m, err
 }
 
 // Names returns every available method name, dropping entries that fail to open.

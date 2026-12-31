@@ -39,7 +39,7 @@ func (a *Auth) ReadDPoPProof(ctx *azugo.Context) (*DPoPProof, error) {
 	}
 }
 
-// DPoPNonce returns the current server nonce for the DPoP proofs of a client.DPoPPolicyNonce client.
+// DPoPNonce returns the current server nonce for DPoP proofs.
 func (a *Auth) DPoPNonce() string {
 	return a.nonces.New()
 }
@@ -117,7 +117,8 @@ func (a *Auth) ReadAccessToken(ctx *azugo.Context) (string, error) {
 
 // VerifyDPoPBinding checks the Authorization header presenting tok, bound to the key thumbprint
 // jkt or unbound when "", holds its DPoP binding: a bound token needs the DPoP scheme and a proof
-// by its key, an unbound one the Bearer scheme.
+// by its key, an unbound one the Bearer scheme. With Configuration.DPoPResourceNonce the proof also
+// needs a current server nonce, which the response carries for the next one.
 func (a *Auth) VerifyDPoPBinding(ctx *azugo.Context, tok, jkt string) error {
 	if _, bound := dpop.Credential(ctx.Header.Get(http.HeaderAuthorization)); !bound {
 		if jkt != "" {
@@ -136,13 +137,26 @@ func (a *Auth) VerifyDPoPBinding(ctx *azugo.Context, tok, jkt string) error {
 		return NewDPoPError(oe.Code, oe.Description)
 	}
 
+	opts := []dpop.ProofOption{dpop.ATH(tok), dpop.ClockSkew(a.config.DPoPProofWindow)}
+
+	if a.config.DPoPResourceNonce {
+		opts = append(opts, a.nonces)
+
+		// Kept on the challenge too, where a cross-origin client first learns the nonce.
+		ctx.Header.SetAlways(dpop.NonceHeaderName, a.DPoPNonce())
+		ctx.Header.AppendAccessControlExposeHeaders(dpop.NonceHeaderName)
+		ctx.Header.SetAlways(http.HeaderAccessControlExposeHeaders, string(ctx.Response().Header.Peek(http.HeaderAccessControlExposeHeaders)))
+	}
+
 	if proof == nil {
 		return NewDPoPError(ErrCodeInvalidDPoPProof, "DPoP proof required")
 	}
 
-	got, err := dpop.ValidateProof(ctx, proof.Proof, proof.Method, proof.URL, a.proofs, dpop.ATH(tok), dpop.ClockSkew(a.config.DPoPProofWindow))
+	got, err := dpop.ValidateProof(ctx, proof.Proof, proof.Method, proof.URL, a.proofs, opts...)
 
 	switch {
+	case errors.Is(err, dpop.ErrUseNonce):
+		return NewDPoPError(ErrCodeUseDPoPNonce, "DPoP proof must carry the server nonce")
 	case errors.Is(err, dpop.ErrInvalidProof):
 		return NewDPoPError(ErrCodeInvalidDPoPProof, "invalid DPoP proof")
 	case err != nil:

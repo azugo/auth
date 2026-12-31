@@ -288,6 +288,11 @@ func (a *Auth) RotateAPIKey(ctx context.Context, in APIKeyRequest) (APIKeyResult
 		return APIKeyResult{}, NewOAuthError(http.StatusBadRequest, ErrCodeInvalidRequest, "api key is revoked or expired")
 	}
 
+	// The key may act for another client than the one asking.
+	if err := a.refuseThirdParty(ctx, key.ClientID); err != nil {
+		return APIKeyResult{}, err
+	}
+
 	now := time.Now()
 
 	tok, hash, err := a.issueAPIKeyToken(key.ID)
@@ -309,6 +314,20 @@ func (a *Auth) RotateAPIKey(ctx context.Context, in APIKeyRequest) (APIKeyResult
 	key.RotatedAt = &now
 
 	return APIKeyResult{Key: key, Token: tok}, nil
+}
+
+// refuseThirdParty returns ErrThirdPartyClient when the client is a third party.
+func (a *Auth) refuseThirdParty(ctx context.Context, clientID string) error {
+	cl, err := a.clients.GetClient(ctx, clientID)
+	if err != nil {
+		return NewOAuthErrorFrom(err)
+	}
+
+	if cl.ThirdParty() {
+		return NewOAuthErrorFrom(ErrThirdPartyClient)
+	}
+
+	return nil
 }
 
 // issueAPIKeyToken mints a token for key id with a fresh random secret and returns it with the
@@ -440,8 +459,11 @@ func (a *Auth) IntrospectWithAPIKey(ctx context.Context, tok string) (UserInfo, 
 	}
 
 	info, sess, _, err := a.introspectClaims(ctx, access)
+	if err != nil {
+		return UserInfo{}, nil, err
+	}
 
-	return info, sess, err
+	return info, sess, nil
 }
 
 // validateAPIKey resolves the valid key and its owner behind decoded API key claims.
@@ -475,6 +497,11 @@ func (a *Auth) validateAPIKey(ctx context.Context, claims *token.APIKeyClaims) (
 
 	if key.Subject != nil {
 		return UserInfo{AuthorizationDetails: contract.AuthorizationDetails{*key.Subject}, ClientID: key.ClientID}, key, nil
+	}
+
+	// A user's key gives a third-party client access the user never consented to.
+	if cl.ThirdParty() {
+		return UserInfo{}, nil, NewOAuthErrorFrom(token.ErrInvalidToken)
 	}
 
 	info, err := a.users.GetUser(ctx, key.UserID)

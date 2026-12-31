@@ -120,6 +120,26 @@ v4.local tokens.
   (the `label` and `icon` config keys of the entry, the name by default), the absolute
   `start_url` or `begin_url` and, for an authenticator, its `interaction` (`link`, `challenge`
   or `webauthn`). `a.LoginMethods(ctx, clientID)` is the same in code.
+* Client trust: `Client.TrustLevel` is first-party by default, `trusted` for a server-side client
+  you operate, `third_party` for one you do not control. A third-party client cannot sign users in
+  itself or register them (no password, passwordless or external sign-in, no `/methods`), and
+  sessions it had before being marked so stop refreshing and its users' API keys stop working. Such a
+  session cannot read or change the account through this library, only sign out and revoke sessions
+  and API keys. It gets users only through
+  `GET /authorize`, which answers `consent_required` until the consent flow is implemented.
+* `prompt` at `GET /authorize`: `none` answers `login_required` to the client instead of a login
+  page and needs `Client.AllowNoPrompt`; `login` and `select_account` need a login completed, or a
+  re-authentication made, within the last minute, so returning to the same URL after the login succeeds;
+  `consent` changes nothing for a client that needs no consent. `request` and `request_uri` are
+  refused as unsupported.
+* WebAuthn as a second factor: import `azugo.io/auth/mfa/webauthn` and add an `mfa_methods` entry
+  with driver `webauthn` and the config keys `rp_id`, `origins`, optional `rp_name` and
+  `user_verification` (`discouraged` by default). Enrollment answers creation options and a pending
+  login request options in `data.publicKey`; the browser's answer is the `response`. Its
+  interaction hint is `webauthn`, and its amr values are the method name and `mfa`.
+  `auth.New` refuses to start when an `mfa_methods` entry does not open, and a login fails rather
+  than skip an enrolled factor whose entry broke later. A factor whose entry was removed no longer
+  counts, so its users can enroll another; a custom driver that needs an entry returns `mfa.ErrNotConfigured` without one.
 * `GET /account/security`: the signed-in user's credentials in one call - whether a password is
   set (`auth.PasswordHolder` user provider), MFA enrollments, linked identities and passwordless
   credentials, each section present only when configured. Until the session has passed MFA, enrollments show only their
@@ -135,10 +155,14 @@ v4.local tokens.
   otherwise (revoking a factor enrolled through the session needs nothing); return
   `auth.NoStepUp` from the policy to relax any of them. A session that falls short gets `401 insufficient_user_authentication`
   (RFC 9470) and re-authenticates in place at `POST /session/reauth` + `/session/reauth/verify`
-  with the password (`auth.PasswordAuthenticator`) or an MFA factor enrolled before the
-  session was created - no new login, other tokens keep working. Only methods that can reach
+  with the password (`auth.PasswordAuthenticator`), or an MFA factor or passkey enrolled before the
+  session was created - no new login, other tokens keep working. An authenticator completed by a link is never offered. Only methods that can reach
   the required level are offered; a factor that reaches it only with the password answers
-  `"password": true` and takes both in one `/session/reauth/verify`.
+  `"password": true` and takes both in one `/session/reauth/verify`. A passkey counts as a second
+  factor only when an ACR level lists its name in `MFASatisfiedByAMR`, and one failed attempt
+  spends its challenge. Removing a passkey or an MFA factor also ends the other sessions it
+  re-authenticated, so a custom session store must keep `Session.ReauthCredentials` and
+  `Session.ReauthEnrollmentIDs`. Its `Update` must refuse a revoked session with `session.ErrNotFound`.
 
 ## Usage
 
@@ -285,6 +309,9 @@ See `_examples/portal` for a complete server-side-rendered app wiring all of the
 * `AUTH_DPOP_PROOF_WINDOW` - How far a DPoP proof's `iat` may lie from the current time, past or
   future. Default `1m`; keep it under `2m`. A client with the nonce DPoP policy is bounded by
   `AUTH_DPOP_NONCE_WINDOW` (default `1m`) instead.
+* `AUTH_DPOP_RESOURCE_NONCE` - Require a current server nonce in the proof presenting a DPoP-bound
+  access token (RFC 9449 section 9): a proof without one gets `401 use_dpop_nonce`, and every
+  response to a bound token carries the `DPoP-Nonce` to use next. Default `false`.
 * `AUTH_BASE_URL` - Public base URL used to resolve the issuer and default cookie path. Optional;
   derived from the request otherwise (needed behind a proxy or on a split origin).
 * `AUTH_ISSUER` - OIDC issuer identifier. Optional; derived from the request base URL when unset.

@@ -560,6 +560,13 @@ func New(app *core.App, config *Configuration, users UserProvider, sessions sess
 	if a.mfaStore != nil {
 		if a.mfaMethods == nil {
 			a.mfaMethods = mfa.NewConfigRegistry(config, a.mfaStore)
+
+			// The registry leaves out an entry that fails to open, which would drop its users' factor.
+			for _, m := range config.MFAMethods {
+				if _, err := a.mfaMethods.Get(context.Background(), cmp.Or(m.Name, m.Driver)); err != nil {
+					return nil, fmt.Errorf("failed to open MFA method: %w", err)
+				}
+			}
 		}
 
 		names, err := a.mfaMethods.Names(context.Background())

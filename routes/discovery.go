@@ -58,6 +58,8 @@ func (h *Handler) discovery(ctx *azugo.Context) {
 		SubjectTypesSupported                     []string `json:"subject_types_supported"`
 		ACRValuesSupported                        []string `json:"acr_values_supported,omitempty"`
 		DPoPSigningAlgValuesSupported             []string `json:"dpop_signing_alg_values_supported"`
+		RequestParameterSupported                 bool     `json:"request_parameter_supported"`
+		RequestURIParameterSupported              bool     `json:"request_uri_parameter_supported"`
 	}{
 		Issuer: issuer,
 		// Endpoints

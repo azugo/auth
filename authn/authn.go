@@ -5,6 +5,7 @@ package authn
 import (
 	"context"
 	"errors"
+	"time"
 
 	"azugo.io/auth/contract"
 )
@@ -51,6 +52,10 @@ type Flow struct {
 	Method string
 	// Hint is the identifier the caller offered, e.g. an email address; "" when none.
 	Hint string
+	// UserID is the signed-in account re-authenticating; "" at sign-in.
+	UserID string
+	// EnrolledBefore is set with UserID: a credential enrolled at or after it is refused.
+	EnrolledBefore time.Time
 	// FinishURL is the absolute GET endpoint that completes a link flow given state and the
 	// response fields as query parameters.
 	FinishURL string
@@ -108,6 +113,15 @@ func MethodInteraction(a Authenticator) string {
 // Referencer is an optional Authenticator extension naming the amr values a sign-in with it records.
 type Referencer interface {
 	AMR() []string
+}
+
+// MethodAMR returns the amr values a sign-in with a under name records.
+func MethodAMR(name string, a Authenticator) []string {
+	if r, ok := a.(Referencer); ok {
+		return r.AMR()
+	}
+
+	return []string{name}
 }
 
 // Addresser is an optional Authenticator extension whose hint is a contact address on the

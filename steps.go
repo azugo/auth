@@ -244,52 +244,128 @@ func (a *Auth) mfaMethodSets(ctx context.Context, userID string, cl *client.Clie
 		return nil, nil, nil
 	}
 
-	names, err := a.mfaMethods.Names(ctx)
+	f, err := a.userFactors(ctx, userID)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	enrolled, err := mfa.EnrolledMethods(ctx, a.mfaStore, userID)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	permitted := filterMethods(names, cl, target)
+	permitted := filterMethods(f.names, cl, target)
 
 	var available []string
 
-	for _, m := range enrolled {
+	for _, m := range f.enrolled {
 		if slices.Contains(permitted, m) {
 			available = append(available, m)
+		}
+	}
+
+	if len(available) == 0 {
+		if err := f.failure(filterMethods(f.enrolled, cl, target)); err != nil {
+			return nil, nil, err
 		}
 	}
 
 	return permitted, available, nil
 }
 
+// userFactors are the MFA methods a user can use or is enrolled in.
+type userFactors struct {
+	// names are the methods that open.
+	names []string
+	// enrolled are the user's methods that are still configured, whether they open or not.
+	enrolled []string
+	// broken holds the errors of the enrolled methods that do not open.
+	broken map[string]error
+}
+
+// failure returns the error of the first broken method among methods, so a user is not taken for
+// one without a factor.
+func (f userFactors) failure(methods []string) error {
+	for _, m := range methods {
+		if err := f.broken[m]; err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// userFactors resolves the MFA methods of userID. An enrolled method missing from the registry's
+// names is opened once more and counts by that one answer.
+func (a *Auth) userFactors(ctx context.Context, userID string) (userFactors, error) {
+	names, err := a.mfaMethods.Names(ctx)
+	if err != nil {
+		return userFactors{}, err
+	}
+
+	methods, err := mfa.EnrolledMethods(ctx, a.mfaStore, userID)
+	if err != nil {
+		return userFactors{}, err
+	}
+
+	f := userFactors{names: slices.Clone(names), broken: make(map[string]error)}
+
+	for _, m := range methods {
+		if !slices.Contains(names, m) {
+			_, err := a.mfaMethods.Get(ctx, m)
+			if errors.Is(err, mfa.ErrUnknownMethod) {
+				continue
+			}
+
+			if err != nil {
+				f.broken[m] = err
+			} else {
+				f.names = append(f.names, m)
+			}
+		}
+
+		f.enrolled = append(f.enrolled, m)
+	}
+
+	return f, nil
+}
+
+// configuredEnrollments returns userID's MFA enrollments but those whose method is no longer
+// configured, which nobody can verify.
+func (a *Auth) configuredEnrollments(ctx context.Context, userID string) ([]*mfa.Enrollment, error) {
+	enrollments, err := a.mfaStore.List(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+
+	return slices.DeleteFunc(enrollments, func(e *mfa.Enrollment) bool {
+		_, err := a.mfaMethods.Get(ctx, e.Method)
+
+		return errors.Is(err, mfa.ErrUnknownMethod)
+	}), nil
+}
+
 // evaluateSteps resolves the target ACR and the login steps for session, skipping the
 // resolved login steps.
 func (a *Auth) evaluateSteps(ctx context.Context, sess *session.Session, info *UserInfo, cl *client.Client, req acrRequest, resolved []string) (pendingState, error) {
-	var names, primary, enrolled []string
+	var (
+		f       userFactors
+		primary []string
+	)
 
 	// The factors matter only when the client or a level can ask for one.
 	if a.mfaStore != nil && (cl.MFAPolicy == client.MFAPolicyRequired || cl.MFAPolicy == client.MFAPolicyOptional ||
 		slices.ContainsFunc(a.config.ACRLevels, func(lvl contract.ACRLevelConfig) bool { return lvl.RequireMFA })) {
 		var err error
 
-		if names, err = a.mfaMethods.Names(ctx); err != nil {
+		if f, err = a.userFactors(ctx, sess.UserID); err != nil {
 			return pendingState{}, err
 		}
 
 		// Only a primary method can be a user's first factor.
-		if primary, err = a.primaryMethods(ctx, names); err != nil {
-			return pendingState{}, err
-		}
-
-		if enrolled, err = mfa.EnrolledMethods(ctx, a.mfaStore, sess.UserID); err != nil {
+		if primary, err = a.primaryMethods(ctx, f.names); err != nil {
 			return pendingState{}, err
 		}
 	}
+
+	// An enrolled factor that cannot be opened still counts toward a level, so the login fails
+	// below instead of settling for a lower one.
+	usable := slices.AppendSeq(slices.Clone(f.names), maps.Keys(f.broken))
 
 	// A level is reachable when already satisfied, or when only its MFA requirement is unmet
 	// and a permitted factor is enrolled, or the user has no factor yet and may enroll one.
@@ -306,7 +382,7 @@ func (a *Auth) evaluateSteps(ctx context.Context, sess *session.Session, info *U
 			return false
 		}
 
-		return intersects(enrolled, filterMethods(names, cl, lvl)) || (len(enrolled) == 0 && len(filterMethods(primary, cl, lvl)) > 0)
+		return intersects(f.enrolled, filterMethods(usable, cl, lvl)) || (len(f.enrolled) == 0 && len(filterMethods(primary, cl, lvl)) > 0)
 	}
 
 	target, err := a.resolveTargetACR(cl, req, reachable)
@@ -344,12 +420,18 @@ func (a *Auth) evaluateSteps(ctx context.Context, sess *session.Session, info *U
 		// Only a user without any factor is onboarded; an enrolled factor that the client or
 		// level does not permit must not be bypassed by enrolling a new one.
 		switch {
-		case intersects(enrolled, filterMethods(names, cl, target)):
+		case intersects(f.enrolled, filterMethods(f.names, cl, target)):
 			sess.Status = session.StatusPendingMFA
-		case required && len(enrolled) == 0 && len(filterMethods(primary, cl, target)) > 0:
+		case required && len(f.enrolled) == 0 && len(filterMethods(primary, cl, target)) > 0:
 			sess.Status = session.StatusPendingMFASetup
-		case required:
-			return pendingState{}, ErrUnmetAuthenticationRequirements
+		default:
+			if err := f.failure(filterMethods(f.enrolled, cl, target)); err != nil {
+				return pendingState{}, err
+			}
+
+			if required {
+				return pendingState{}, ErrUnmetAuthenticationRequirements
+			}
 		}
 	}
 
@@ -425,6 +507,10 @@ func evaluateGates[S LoginStep](ctx context.Context, a *Auth, sess *session.Sess
 // startSession resolves the login steps for a freshly authenticated sess, persists it and
 // returns the final credentials when active or a step token when pending.
 func (a *Auth) startSession(ctx context.Context, sess *session.Session, cl *client.Client, clientProven bool, jkt string, req acrRequest, returnTo string, baseURL, mountPath string) (LoginResult, error) {
+	if cl.ThirdParty() {
+		return LoginResult{}, NewOAuthErrorFrom(ErrThirdPartyClient)
+	}
+
 	if cl.DPoPRequired() {
 		sess.DPoPJKT = jkt
 	}
@@ -443,10 +529,12 @@ func (a *Auth) startSession(ctx context.Context, sess *session.Session, cl *clie
 	sess.AuthMethods = sess.AMR
 	sess.AuthACR = sess.ACR
 	sess.AuthMFA = a.mfaVerified(sess)
+	sess.LoggedInAt = now
 	sess.ExpiresAt = now.Add(a.config.SessionTTL)
 
 	// A pending session lives only as long as its step token.
 	if sess.Status != session.StatusActive {
+		sess.LoggedInAt = time.Time{}
 		sess.ExpiresAt = now.Add(a.config.PendingTTL)
 	}
 
@@ -636,7 +724,7 @@ func (a *Auth) selectMFA(ctx context.Context, sess *session.Session, cl *client.
 	}
 
 	if force || method != st.Method {
-		challengeID, data, err := a.openMFAChallenge(ctx, sess.ID, sess.UserID, sess.ExpiresAt, cl.ID, method, m)
+		challengeID, data, err := a.openMFAChallenge(ctx, sess.ID, sess.UserID, sess.ExpiresAt, time.Time{}, cl.ID, method, m)
 		if err != nil {
 			return err
 		}
@@ -654,9 +742,19 @@ func (a *Auth) selectMFA(ctx context.Context, sess *session.Session, cl *client.
 	return nil
 }
 
-// openMFAChallenge opens a challenge for method within flow id under the resend limits and the
-// user's per-user budget.
-func (a *Auth) openMFAChallenge(ctx context.Context, id, userID string, expiresAt time.Time, clientID, method string, m mfa.Method) (string, map[string]any, error) {
+// openMFAChallenge opens a challenge for method within flow id, for the factors enrolled before
+// enrolledBefore, or all when it is zero. Unless the method is silent, the resend limits and the
+// user's per-user budget apply.
+func (a *Auth) openMFAChallenge(ctx context.Context, id, userID string, expiresAt, enrolledBefore time.Time, clientID, method string, m mfa.Method) (string, map[string]any, error) {
+	if mfa.MethodSilent(m) {
+		challengeID, data, err := m.BeginVerify(ctx, userID, enrolledBefore)
+		if err != nil {
+			return "", nil, NewOAuthErrorFrom(err)
+		}
+
+		return challengeID, data, nil
+	}
+
 	budget := "mfa-open:" + userID
 
 	release, err := a.limitChallenge(ctx, id, budget, time.Until(expiresAt), clientID, method)
@@ -664,11 +762,11 @@ func (a *Auth) openMFAChallenge(ctx context.Context, id, userID string, expiresA
 		return "", nil, err
 	}
 
-	challengeID, data, err := m.BeginVerify(ctx, userID)
+	challengeID, data, err := m.BeginVerify(ctx, userID, enrolledBefore)
 
-	// A self-contained method issues nothing and a failed one delivered nothing, so
-	// neither counts against the limits and neither holds the cooldown.
-	if challengeID == "" {
+	// Only a challenge that reached the user counts against the limits and holds the cooldown.
+	delivered := challengeID != ""
+	if !delivered {
 		release()
 	}
 
@@ -676,7 +774,7 @@ func (a *Auth) openMFAChallenge(ctx context.Context, id, userID string, expiresA
 		return "", nil, NewOAuthErrorFrom(err)
 	}
 
-	if challengeID != "" {
+	if delivered {
 		a.failThrottle(ctx, []string{budget})
 	}
 
@@ -810,6 +908,10 @@ func (a *Auth) resolveStepSession(ctx context.Context, claims *token.AccessClaim
 	cl, err := a.clients.GetClient(ctx, sess.ClientID)
 	if err != nil {
 		return nil, NewOAuthErrorFrom(err)
+	}
+
+	if cl.ThirdParty() {
+		return nil, NewOAuthErrorFrom(ErrThirdPartyClient)
 	}
 
 	// Completing a step or switching proves only the user, so a client that holds credentials gets
@@ -978,10 +1080,11 @@ func (a *Auth) advanceSession(ctx context.Context, sc *stepContext, returnTo str
 
 	sess.AuthACR = a.authACR(primaryMethod(sess), sess.AuthMethods, mfaMethod)
 
-	if lvl := a.acrLevel(sess.AuthACR); lvl != nil && intersects(sess.AuthMethods, lvl.MFASatisfiedByAMR) {
+	if a.amrSatisfiesMFA(sess.AuthACR, sess.AuthMethods) {
 		sess.AuthMFA = true
 	}
 
+	sess.LoggedInAt = now
 	sess.ExpiresAt = now.Add(a.config.SessionTTL)
 
 	cookie, _, err := a.commitSession(ctx, sess, "", retired, now)

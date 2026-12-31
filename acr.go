@@ -151,7 +151,10 @@ func primaryMethod(sess *session.Session) string {
 
 // levelSatisfied reports whether session already meets required level.
 func levelSatisfied(lvl *contract.ACRLevelConfig, sess *session.Session) bool {
-	return levelMet(lvl, primaryMethod(sess), sess.AMR, sess.MFAMethod)
+	return levelMet(lvl, primaryMethod(sess), sess.AMR, sess.MFAMethod) ||
+		slices.ContainsFunc(sess.ReauthCredentials, func(ref session.CredentialRef) bool {
+			return levelMet(lvl, ref.Method, sess.AMR, sess.MFAMethod)
+		})
 }
 
 // levelMet reports whether an authentication with primary (empty when it proved none), amr and
@@ -187,9 +190,16 @@ func (a *Auth) highestLevel(primary string, amr []string, mfaMethod string) *con
 	return best
 }
 
-// satisfiedACR returns the highest configured level session meets.
+// satisfiedACR returns the highest configured level session meets by any of its authentications.
 func (a *Auth) satisfiedACR(sess *session.Session) string {
 	best := a.highestLevel(primaryMethod(sess), sess.AMR, sess.MFAMethod)
+
+	for _, ref := range sess.ReauthCredentials {
+		if lvl := a.highestLevel(ref.Method, sess.AMR, sess.MFAMethod); lvl != nil && (best == nil || lvl.Level > best.Level) {
+			best = lvl
+		}
+	}
+
 	if best == nil {
 		return ""
 	}

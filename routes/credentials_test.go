@@ -2,6 +2,7 @@ package routes
 
 import (
 	"testing"
+	"time"
 
 	"azugo.io/auth"
 	"azugo.io/auth/authn"
@@ -329,4 +330,40 @@ func TestChangePasswordFormRevokesCredentials(t *testing.T) {
 	left, err = store.List(t.Context(), sess.UserID)
 	qt.Assert(t, qt.IsNil(err))
 	qt.Check(t, qt.HasLen(left, 0))
+}
+
+func TestReauthWithPasskeyOverHTTP(t *testing.T) {
+	a := passkeyTestAuth(t)
+	app := newTestApp(t)
+	Bind(app, "/auth", a)
+
+	tc := app.TestClient()
+	d := passkeytest.NewDevice(t)
+
+	enrollPasskey(t, tc, tc.WithHeader("Authorization", "Bearer "+loginFor(t, a, "spa").AccessToken), d, "laptop")
+
+	login := loginFor(t, a, "spa")
+	bearer := tc.WithHeader("Authorization", "Bearer "+login.AccessToken)
+
+	_, sess, err := a.IntrospectToken(t.Context(), login.AccessToken)
+	qt.Assert(t, qt.IsNil(err))
+
+	sess.AuthTime = time.Now().Add(-time.Hour)
+	qt.Assert(t, qt.IsNil(a.Sessions().Update(t.Context(), sess)))
+
+	resp, err := tc.PostJSON("/auth/session/reauth", map[string]any{"action": auth.ActionEnrollAuthenticator, "method": "passkey"}, bearer)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.Equals(resp.StatusCode(), 200))
+
+	begin := decodeJSON[challengeBody](t, resp)
+	fasthttp.ReleaseResponse(resp)
+	qt.Check(t, qt.Equals(begin.Interaction, "webauthn"))
+
+	resp, err = tc.PostJSON("/auth/session/reauth/verify", map[string]any{"response": d.Get(t, begin.Data, passkeytest.Origin)}, bearer)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.Equals(resp.StatusCode(), 204))
+	fasthttp.ReleaseResponse(resp)
+
+	_, err = a.RequireStepUp(t.Context(), login.AccessToken, auth.ActionEnrollAuthenticator)
+	qt.Check(t, qt.IsNil(err))
 }

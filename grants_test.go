@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"azugo.io/auth/contract"
 	"azugo.io/auth/event"
 	"azugo.io/auth/mfa"
+	"azugo.io/auth/mfa/webauthn"
 	"azugo.io/auth/session"
 	"azugo.io/auth/token"
 
@@ -1490,4 +1492,322 @@ func TestPrivateKeyJWTAssertionJTIIsScopedPerClient(t *testing.T) {
 
 	// Its own replay is still refused.
 	qt.Check(t, qt.Equals(oauthErrorCode(t, grant("svc-a", aPriv)), ErrCodeInvalidClient))
+}
+
+func TestAuthorizePrompt(t *testing.T) {
+	cfg := validConfig()
+	cfg.ClockSkew = time.Minute
+
+	silent := codeClient()
+	silent.ID = "silent"
+	silent.AllowNoPrompt = true
+
+	a := newGrantsTestAuth(t, cfg, nil, portalClient(), codeClient(), silent)
+	fresh := login(t, a)
+	old := login(t, a)
+
+	_, sess, err := a.IntrospectToken(context.Background(), old)
+	qt.Assert(t, qt.IsNil(err))
+
+	sess.AuthTime = time.Now().Add(-time.Hour)
+	sess.LoggedInAt = sess.AuthTime
+	qt.Assert(t, qt.IsNil(a.Sessions().Update(context.Background(), sess)))
+
+	for name, tt := range map[string]struct {
+		client string
+		prompt string
+		cookie string
+		maxAge string
+		want   string // redirect fragment; "" = the login page
+	}{
+		"none":                    {"silent", "none", old, "", "code="},
+		"none without session":    {"silent", "none", "", "", "error=login_required"},
+		"none beyond max_age":     {"silent", "none", old, "600", "error=login_required"},
+		"none not allowed":        {"web", "none", old, "", "error=invalid_request"},
+		"none with another value": {"silent", "none login", old, "", "error=invalid_request"},
+		"unknown value":           {"web", "create", old, "", "error=invalid_request"},
+		"login":                   {"web", "login", old, "", ""},
+		"login just made":         {"web", "login", fresh, "", "code="},
+		"select_account":          {"web", "select_account", old, "", ""},
+		"login and consent":       {"web", "login consent", old, "", ""},
+		"consent, first party":    {"web", "consent", old, "", "code="},
+		"no prompt":               {"web", "", old, "", "code="},
+	} {
+		t.Run(name, func(t *testing.T) {
+			res, err := a.Authorize(context.Background(), AuthorizeRequest{
+				ResponseType: "code", ClientID: tt.client, RedirectURI: "https://web.example/callback", Scope: "openid", State: "xyz",
+				CodeChallenge: pkceChallenge, CodeChallengeMethod: "S256", Prompt: tt.prompt, MaxAge: tt.maxAge, SessionToken: tt.cookie,
+			})
+			if tt.want == "" {
+				qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeLoginRequired))
+
+				return
+			}
+
+			qt.Assert(t, qt.IsNil(err))
+			qt.Check(t, qt.StringContains(res.Redirect, tt.want))
+			qt.Check(t, qt.StringContains(res.Redirect, "state=xyz"))
+		})
+	}
+}
+
+func TestAuthorizeRefusesRequestObjects(t *testing.T) {
+	a := newGrantsTestAuth(t, nil, nil, portalClient(), codeClient())
+
+	for want, in := range map[string]AuthorizeRequest{
+		"error=request_not_supported":     {Request: "eyJ"},
+		"error=request_uri_not_supported": {RequestURI: "https://web.example/request"},
+	} {
+		in.ResponseType = "code"
+		in.ClientID = "web"
+		in.RedirectURI = "https://web.example/callback"
+
+		res, err := a.Authorize(context.Background(), in)
+		qt.Assert(t, qt.IsNil(err))
+		qt.Check(t, qt.StringContains(res.Redirect, want))
+	}
+}
+
+func TestThirdPartyClientNeedsConsent(t *testing.T) {
+	for _, level := range []client.TrustLevel{client.TrustLevelThirdParty, "unknown"} {
+		t.Run(string(level), func(t *testing.T) {
+			ctx := context.Background()
+
+			partner := codeClient()
+			partner.TrustLevel = level
+			partner.AllowNoPrompt = true
+			partner.GrantTypes = append(partner.GrantTypes, client.GrantTypePassword)
+
+			a := newGrantsTestAuth(t, nil, nil, portalClient(), partner)
+
+			for _, prompt := range []string{"", "none", "consent"} {
+				res, err := a.Authorize(ctx, AuthorizeRequest{
+					ResponseType: "code", ClientID: "web", RedirectURI: "https://web.example/callback", Scope: "openid",
+					CodeChallenge: pkceChallenge, CodeChallengeMethod: "S256", Prompt: prompt, SessionToken: login(t, a),
+				})
+				qt.Assert(t, qt.IsNil(err))
+				qt.Check(t, qt.StringContains(res.Redirect, "error=consent_required"))
+			}
+
+			// Its own sign-in would skip the consent.
+			_, err := a.Login(ctx, LoginRequest{Credentials: ClientCredentials{ClientID: "web"}, Username: "alice", Password: "secret123"})
+			qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeUnauthorizedClient))
+
+			_, err = a.LoginMethods(ctx, "web")
+			qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeUnauthorizedClient))
+		})
+	}
+}
+
+func TestTrustedClientNeedsNoConsent(t *testing.T) {
+	trusted := codeClient()
+	trusted.TrustLevel = client.TrustLevelTrusted
+
+	a := newGrantsTestAuth(t, nil, nil, portalClient(), trusted)
+
+	authorizeCode(t, a, login(t, a), "openid", "")
+}
+
+func TestAuthorizePromptLoginWindow(t *testing.T) {
+	cfg := validConfig()
+	cfg.ClockSkew = 0
+
+	a := newGrantsTestAuth(t, cfg, nil, portalClient(), codeClient())
+	cookie := login(t, a)
+
+	_, sess, err := a.IntrospectToken(context.Background(), cookie)
+	qt.Assert(t, qt.IsNil(err))
+
+	for name, tt := range map[string]struct {
+		authenticated, completed time.Duration
+		met                      bool
+	}{
+		"just now":         {0, 0, true},
+		"long steps":       {10 * time.Minute, 0, true},
+		"re-authenticated": {0, time.Hour, true},
+		"both long ago":    {time.Hour, time.Hour, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sess.AuthTime = time.Now().Add(-tt.authenticated)
+			sess.LoggedInAt = time.Now().Add(-tt.completed)
+			qt.Assert(t, qt.IsNil(a.Sessions().Update(context.Background(), sess)))
+
+			res, err := a.Authorize(context.Background(), AuthorizeRequest{
+				ResponseType: "code", ClientID: "web", RedirectURI: "https://web.example/callback", Scope: "openid",
+				CodeChallenge: pkceChallenge, CodeChallengeMethod: "S256", Prompt: "login", SessionToken: cookie,
+			})
+			if !tt.met {
+				qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeLoginRequired))
+
+				return
+			}
+
+			qt.Assert(t, qt.IsNil(err))
+			qt.Check(t, qt.StringContains(res.Redirect, "code="))
+		})
+	}
+}
+
+// failingSessions is a session store whose lookups fail.
+type failingSessions struct {
+	session.Store
+	err error
+}
+
+func (s *failingSessions) Get(ctx context.Context, id string) (*session.Session, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+
+	return s.Store.Get(ctx, id)
+}
+
+func TestAuthorizeReportsSessionStoreFailure(t *testing.T) {
+	web := codeClient()
+	web.AllowNoPrompt = true
+
+	a := newGrantsTestAuth(t, nil, nil, portalClient(), web)
+	sessions := &failingSessions{Store: a.sessions}
+	a.sessions = sessions
+	cookie := login(t, a)
+	sessions.err = errors.New("store down")
+
+	in := AuthorizeRequest{
+		ResponseType: "code", ClientID: "web", RedirectURI: "https://web.example/callback", Scope: "openid",
+		CodeChallenge: pkceChallenge, CodeChallengeMethod: "S256", SessionToken: cookie,
+	}
+
+	_, err := a.Authorize(context.Background(), in)
+	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeServerError))
+
+	in.Prompt = "none"
+
+	res, err := a.Authorize(context.Background(), in)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.StringContains(res.Redirect, "error=server_error"))
+}
+
+func TestReclassifiedClientLosesItsSessions(t *testing.T) {
+	ctx := context.Background()
+	cl := portalClient()
+	a := newGrantsTestAuth(t, nil, nil, cl)
+	cookie := login(t, a)
+
+	registry, _ := a.Clients().(*client.MemoryRegistry)
+	cl.TrustLevel = client.TrustLevelThirdParty
+	registry.Add(cl)
+
+	_, err := a.Refresh(ctx, RefreshRequest{Token: cookie})
+	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeUnauthorizedClient))
+
+	// The shared session start refuses it too, whatever flow began before the change.
+	_, err = a.startSession(ctx, &session.Session{UserID: "u1", ClientID: "spa"}, cl, true, "", acrRequest{}, "", "", "")
+	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeUnauthorizedClient))
+
+	_, err = a.stepSession(ctx, cookie, session.StatusActive)
+	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeUnauthorizedClient))
+}
+
+// failingUsers is a user provider whose lookups fail.
+type failingUsers struct {
+	UserProvider
+	err error
+}
+
+func (u *failingUsers) GetUser(context.Context, string) (UserInfo, error) {
+	return UserInfo{}, u.err
+}
+
+func TestAuthorizeSendsRefusedUserToLogin(t *testing.T) {
+	web := codeClient()
+	web.AllowNoPrompt = true
+
+	a := newGrantsTestAuth(t, nil, nil, portalClient(), web)
+	cookie := login(t, a)
+	a.users = &failingUsers{UserProvider: a.users, err: errors.New("account disabled")}
+
+	in := AuthorizeRequest{
+		ResponseType: "code", ClientID: "web", RedirectURI: "https://web.example/callback", Scope: "openid",
+		CodeChallenge: pkceChallenge, CodeChallengeMethod: "S256", SessionToken: cookie,
+	}
+
+	_, err := a.Authorize(context.Background(), in)
+	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeLoginRequired))
+
+	in.Prompt = "none"
+
+	res, err := a.Authorize(context.Background(), in)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.StringContains(res.Redirect, "error=server_error"))
+
+	_, sess, err := a.IntrospectToken(context.Background(), cookie)
+	qt.Check(t, qt.IsNotNil(err))
+	qt.Check(t, qt.IsNil(sess))
+}
+
+// failingCodes is a code store that cannot save.
+type failingCodes struct {
+	nilReplayStore
+}
+
+func (failingCodes) Save(context.Context, *code.AuthorizationCode) error {
+	return errors.New("store down")
+}
+
+func TestSilentAuthorizeRedirectsBackendFailures(t *testing.T) {
+	ctx := context.Background()
+	web := codeClient()
+	web.AllowNoPrompt = true
+	web.MFAPolicy = client.MFAPolicyOptional
+
+	store := mfa.NewMemoryStore()
+	a := newGrantsTestAuth(t, nil, []Option{MFAStore(store)}, portalClient(), web)
+	cookie := login(t, a)
+
+	in := AuthorizeRequest{
+		ResponseType: "code", ClientID: "web", RedirectURI: "https://web.example/callback", Scope: "openid", State: "xyz",
+		CodeChallenge: pkceChallenge, CodeChallengeMethod: "S256", SessionToken: cookie,
+	}
+
+	check := func(t *testing.T) {
+		t.Helper()
+
+		in.Prompt = ""
+		_, err := a.Authorize(ctx, in)
+		qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeServerError))
+
+		in.Prompt = "none"
+		res, err := a.Authorize(ctx, in)
+		qt.Assert(t, qt.IsNil(err))
+		qt.Check(t, qt.StringContains(res.Redirect, "error=server_error"))
+		qt.Check(t, qt.StringContains(res.Redirect, "state=xyz"))
+	}
+
+	codes := a.codes
+	a.codes = failingCodes{}
+
+	check(t)
+
+	a.codes = codes
+
+	// A factor that no longer opens.
+	qt.Assert(t, qt.IsNil(store.Enroll(ctx, &mfa.Enrollment{ID: "e1", UserID: "u1", Method: "key", CreatedAt: time.Now()})))
+	a.Config().MFAMethods = []MFAMethodConfig{{Name: "key", Driver: webauthn.DriverName}}
+
+	check(t)
+}
+
+func TestReclassifiedClientCannotRedeemItsCode(t *testing.T) {
+	web := codeClient()
+	a := newGrantsTestAuth(t, nil, nil, portalClient(), web)
+	val := authorizeCode(t, a, login(t, a), "openid", "")
+
+	registry, _ := a.Clients().(*client.MemoryRegistry)
+	web.TrustLevel = client.TrustLevelThirdParty
+	registry.Add(web)
+
+	_, err := a.AuthorizationCodeGrant(context.Background(), AuthorizationCodeGrantRequest{
+		Credentials: ClientCredentials{ClientID: "web"}, Code: val, RedirectURI: "https://web.example/callback", CodeVerifier: pkceVerifier,
+	})
+	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeUnauthorizedClient))
 }

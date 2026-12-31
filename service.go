@@ -133,7 +133,7 @@ func (a *Auth) Login(ctx context.Context, in LoginRequest) (LoginResult, error) 
 		return LoginResult{}, err
 	}
 
-	if !cl.GrantTypeAllowed(client.GrantTypePassword) || !cl.AuthMethodAllowed(client.AuthMethodPassword) {
+	if !cl.GrantTypeAllowed(client.GrantTypePassword) || !cl.SignInAllowed(client.AuthMethodPassword) {
 		return LoginResult{}, NewOAuthError(http.StatusBadRequest, ErrCodeUnauthorizedClient, "client is not allowed to use the password grant")
 	}
 
@@ -226,6 +226,10 @@ func (a *Auth) Refresh(ctx context.Context, in RefreshRequest) (LoginResult, err
 	cl, err := a.clients.GetClient(ctx, sess.ClientID)
 	if err != nil {
 		return LoginResult{}, NewOAuthErrorFrom(err)
+	}
+
+	if cl.ThirdParty() {
+		return LoginResult{}, NewOAuthErrorFrom(ErrThirdPartyClient)
 	}
 
 	// A client that holds credentials proves itself before its session yields tokens.
@@ -350,13 +354,30 @@ func (a *Auth) Logout(ctx context.Context, in LogoutRequest) (LogoutResult, erro
 // and returns the resolved user and session.
 func (a *Auth) IntrospectToken(ctx context.Context, tok string) (UserInfo, *session.Session, error) {
 	info, sess, _, err := a.introspect(ctx, tok)
+	if err != nil {
+		return UserInfo{}, nil, err
+	}
 
-	return info, sess, err
+	return info, sess, nil
 }
 
 // IntrospectFirstParty validates a token like IntrospectToken but additionally requires it to
-// be the session's own credential.
+// be the session's own credential and its client not to be a third party.
 func (a *Auth) IntrospectFirstParty(ctx context.Context, tok string) (UserInfo, *session.Session, error) {
+	info, sess, err := a.ownSession(ctx, tok)
+	if err != nil {
+		return UserInfo{}, nil, err
+	}
+
+	if err := a.refuseThirdParty(ctx, sess.ClientID); err != nil {
+		return UserInfo{}, nil, err
+	}
+
+	return info, sess, nil
+}
+
+// ownSession resolves the active session tok is the own credential of, whatever its client.
+func (a *Auth) ownSession(ctx context.Context, tok string) (UserInfo, *session.Session, error) {
 	info, sess, claims, err := a.introspect(ctx, tok)
 	if err != nil {
 		return UserInfo{}, nil, err
@@ -382,7 +403,8 @@ func (a *Auth) introspect(ctx context.Context, tok string) (UserInfo, *session.S
 	return a.introspectClaims(ctx, claims)
 }
 
-// introspectClaims resolves the active session and user behind decoded access claims.
+// introspectClaims resolves the active session and user behind decoded access claims. The session
+// is returned along with the error when only the user could not be loaded.
 func (a *Auth) introspectClaims(ctx context.Context, claims *token.AccessClaims) (UserInfo, *session.Session, *token.AccessClaims, error) {
 	sess, err := a.liveSession(ctx, claims)
 	if err != nil {
@@ -391,7 +413,7 @@ func (a *Auth) introspectClaims(ctx context.Context, claims *token.AccessClaims)
 
 	info, err := a.users.GetUser(ctx, sess.UserID)
 	if err != nil {
-		return UserInfo{}, nil, nil, NewOAuthErrorFrom(err)
+		return UserInfo{}, sess, nil, NewOAuthErrorFrom(err)
 	}
 
 	info.Scope = allowedScope(info.Scope, strings.FieldsSeq(sess.Scope))
@@ -596,9 +618,13 @@ func (a *Auth) RevokeMFASessions(ctx context.Context, userID, keepSessionID stri
 	var revoked []*session.Session
 
 	for _, s := range sessions {
-		if s.ID == keepSessionID || !s.Valid() || s.MFAMethod == "" || !slices.ContainsFunc(enrolled, func(e *mfa.Enrollment) bool {
+		if s.ID == keepSessionID || !s.Valid() || !slices.ContainsFunc(enrolled, func(e *mfa.Enrollment) bool {
+			if slices.Contains(s.ReauthEnrollmentIDs, e.ID) {
+				return true
+			}
+
 			if s.MFAEnrollmentID == "" {
-				return e.Method == s.MFAMethod
+				return s.MFAMethod != "" && e.Method == s.MFAMethod
 			}
 
 			return e.ID == s.MFAEnrollmentID
@@ -621,6 +647,17 @@ func (a *Auth) DropFederatedHints(ctx context.Context, sessions []*session.Sessi
 	for _, s := range sessions {
 		_ = deleteSynced(ctx, a.fedIDTokens, s.ID)
 	}
+}
+
+// abandonSession revokes sess, whose authentication did not hold up after it was stored.
+func (a *Auth) abandonSession(ctx context.Context, sess *session.Session) error {
+	if err := a.sessions.Revoke(ctx, sess.ID); err != nil && !errors.Is(err, session.ErrNotFound) {
+		return NewOAuthErrorFrom(err)
+	}
+
+	a.DropFederatedHints(ctx, []*session.Session{sess})
+
+	return nil
 }
 
 // issueSessionCookie mints and registers a fresh session-cookie JTI for sess and returns the

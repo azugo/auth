@@ -13,7 +13,8 @@ import (
 
 // UserProvider loads user data.
 type UserProvider interface {
-	// GetUser returns the current state of a user by ID.
+	// GetUser returns the current state of a user by ID, or ErrUserNotFound for an account that is
+	// gone or disabled; any other error is taken for an outage.
 	GetUser(ctx context.Context, userID string) (UserInfo, error)
 }
 

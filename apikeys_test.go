@@ -813,3 +813,46 @@ func TestChangePasswordKeepsSubjectAPIKeys(t *testing.T) {
 	_, _, err = a.ValidateAPIKey(context.Background(), subject.Token)
 	qt.Check(t, qt.IsNil(err))
 }
+
+func TestThirdPartyClientHasNoUserAPIKeys(t *testing.T) {
+	ctx := context.Background()
+	a, tok := newAPIKeyTestAuth(t)
+
+	user, err := a.CreateAPIKey(ctx, CreateAPIKeyRequest{Token: tok, Name: "ci"})
+	qt.Assert(t, qt.IsNil(err))
+
+	subject, err := a.IssueSubjectAPIKey(ctx, SubjectAPIKeyRequest{Type: "deployment", Identifier: "1", ClientID: "spa"})
+	qt.Assert(t, qt.IsNil(err))
+
+	registry, _ := a.Clients().(*client.MemoryRegistry)
+	cl := apiKeyClient()
+	cl.TrustLevel = client.TrustLevelThirdParty
+	registry.Add(cl)
+
+	_, _, err = a.ValidateAPIKey(ctx, user.Token)
+	qt.Check(t, qt.Equals(oauthErrorCode(t, err), ErrCodeInvalidToken))
+
+	_, err = a.CreateAPIKey(ctx, CreateAPIKeyRequest{Token: tok, Name: "more"})
+	qt.Check(t, qt.ErrorIs(err, ErrThirdPartyClient))
+
+	_, err = a.RotateAPIKey(ctx, APIKeyRequest{Token: tok, ID: user.Key.ID})
+	qt.Check(t, qt.ErrorIs(err, ErrThirdPartyClient))
+
+	// The app itself issued the object's key.
+	_, _, err = a.ValidateAPIKey(ctx, subject.Token)
+	qt.Check(t, qt.IsNil(err))
+
+	qt.Check(t, qt.IsNil(a.RevokeAPIKey(ctx, APIKeyRequest{Token: tok, ID: user.Key.ID})))
+}
+
+func TestIntrospectWithAPIKeyReturnsNoSessionOnError(t *testing.T) {
+	a, tok := newAPIKeyTestAuth(t)
+
+	users, ok := a.users.(fakeUsers)
+	qt.Assert(t, qt.IsTrue(ok))
+	delete(users.users, "alice")
+
+	_, sess, err := a.IntrospectWithAPIKey(context.Background(), tok)
+	qt.Check(t, qt.ErrorIs(err, ErrUserNotFound))
+	qt.Check(t, qt.IsNil(sess))
+}

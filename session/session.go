@@ -31,6 +31,12 @@ const (
 	StatusPendingStep Status = "pending_step"
 )
 
+// CredentialRef names an enrolled credential of a passwordless authenticator.
+type CredentialRef struct {
+	Method string
+	ID     string
+}
+
 // Session is the server-side record for an authenticated (or pending) login.
 type Session struct {
 	ID        string
@@ -49,10 +55,17 @@ type Session struct {
 	Authenticator string
 	// CredentialID is the enrolled credential of Authenticator that signed the user in ("" = none).
 	CredentialID string
-	ACR          string   // satisfied authentication context class (trust level)
-	AMR          []string // authentication methods references actually used, e.g. ["pwd","otp"]
+	// ReauthEnrollmentIDs are the MFA enrollments that re-authenticated the session.
+	ReauthEnrollmentIDs []string
+	// ReauthCredentials are the enrolled passwordless credentials that re-authenticated the session.
+	ReauthCredentials []CredentialRef
+	ACR               string   // satisfied authentication context class (trust level)
+	AMR               []string // authentication methods references actually used, e.g. ["pwd","otp"]
 	// AuthTime is when the user last authenticated, at login or re-authentication.
 	AuthTime time.Time
+	// LoggedInAt is when the login completed with all its steps (zero = still pending, or a session
+	// stored before it was recorded).
+	LoggedInAt time.Time
 	// AuthMethods are the amr values of that last authentication.
 	AuthMethods []string
 	// AuthACR is the authentication context class that last authentication reached on its own.
@@ -142,7 +155,8 @@ type Store interface {
 	Create(ctx context.Context, s *Session) error
 	// Get session by ID.
 	Get(ctx context.Context, id string) (*Session, error)
-	// Update persists the current state of an existing session (status, MFA/ACR fields, expiry).
+	// Update persists the current state of an existing session (status, MFA/ACR fields, expiry), or
+	// returns ErrNotFound when it is missing or already revoked, checked atomically with the write.
 	Update(ctx context.Context, s *Session) error
 	// Touch records activity on an active session: LastSeen becomes now and IdleExpiresAt
 	// idleExpiresAt.
