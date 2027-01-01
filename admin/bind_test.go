@@ -159,7 +159,7 @@ func TestScopesAuthorizePerAction(t *testing.T) {
 }
 
 func TestBindMountsByCapability(t *testing.T) {
-	a := newTestAuth(t, newStubUsers(), session.NewMemoryStore(), client.NewMemoryRegistry(testClient()))
+	a := newTestAuth(t, newStubUsers(), session.NewMemoryStore(), unlistedRegistry{client.NewMemoryRegistry(testClient())})
 	tc := bindTestAdmin(t, a)
 	tok := login(t, operator(t, a), "root")
 

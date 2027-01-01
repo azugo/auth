@@ -15,6 +15,7 @@ import (
 	"azugo.io/auth/authn"
 	"azugo.io/auth/client"
 	"azugo.io/auth/code"
+	"azugo.io/auth/consent"
 	"azugo.io/auth/contact"
 	"azugo.io/auth/contract"
 	"azugo.io/auth/dpop"
@@ -123,6 +124,10 @@ type Auth struct {
 	fedIDTokens cache.Instance[string]
 
 	apiKeys apikey.Store // nil = API keys disabled
+
+	consents consent.Store // nil = third-party clients refused
+	// consentRequests holds the authorization requests waiting for the user's consent
+	consentRequests cache.Instance[consentState]
 
 	authenticators authn.Registry
 	authnStore     authn.Store // nil = no enrolled passwordless credentials
@@ -256,6 +261,11 @@ func APIKeyStore(s apikey.Store) Option {
 	return func(a *Auth) { a.apiKeys = s }
 }
 
+// ConsentStore enables third-party clients. Without it New refuses a registry that lists one.
+func ConsentStore(s consent.Store) Option {
+	return func(a *Auth) { a.consents = s }
+}
+
 // MFARegistry replaces the default Configuration.MFAMethods-backed method registry with a
 // custom.
 func MFARegistry(r mfa.Registry) Option {
@@ -365,6 +375,29 @@ func New(app *core.App, config *Configuration, users UserProvider, sessions sess
 		}
 
 		a.keys = keys
+	}
+
+	if l, ok := clients.(client.Lister); ok {
+		registered, _, err := l.ListClients(context.Background(), nil)
+		if err != nil {
+			// The registry may not be reachable yet; GET /authorize checks each client again.
+			a.Log(a.app.BackgroundContext()).Warn("failed to check the registered clients", zap.Error(err))
+		}
+
+		for _, cl := range registered {
+			if err := a.checkThirdParty(cl); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if a.consents != nil {
+		requests, err := cache.Create[consentState](app.Cache(), "auth:consent", cache.SensitiveKeys())
+		if err != nil {
+			return nil, fmt.Errorf("failed to create consent request store: %w", err)
+		}
+
+		a.consentRequests = requests
 	}
 
 	if a.codes == nil {
@@ -650,6 +683,25 @@ func New(app *core.App, config *Configuration, users UserProvider, sessions sess
 	return a, nil
 }
 
+// checkThirdParty reports what a third-party client lacks to be served.
+func (a *Auth) checkThirdParty(cl *client.Client) error {
+	switch {
+	// Only the code flow involves a user.
+	case !cl.ThirdParty() || !cl.GrantTypeAllowed(client.GrantTypeAuthorizationCode):
+		return nil
+	case a.consents == nil:
+		return fmt.Errorf("client %q of trust level %q requires a consent store", cl.ID, cl.TrustLevel)
+	case a.config.ConsentURI == "":
+		return fmt.Errorf("client %q of trust level %q requires a consent page", cl.ID, cl.TrustLevel)
+	case cl.AccessTokenType != client.AccessTokenTypeJWT:
+		return fmt.Errorf("client %q of trust level %q requires JWT access tokens", cl.ID, cl.TrustLevel)
+	case a.keys == nil:
+		return fmt.Errorf("client %q of trust level %q requires a key provider", cl.ID, cl.TrustLevel)
+	default:
+		return nil
+	}
+}
+
 // Users returns the configured user provider.
 func (a *Auth) Users() UserProvider {
 	return a.users
@@ -704,6 +756,11 @@ func (a *Auth) MFA() mfa.Store {
 // APIKeys returns the configured API key store, or nil when API keys are disabled.
 func (a *Auth) APIKeys() apikey.Store {
 	return a.apiKeys
+}
+
+// Consent returns the configured consent store, or nil when third-party clients are not enabled.
+func (a *Auth) Consent() consent.Store {
+	return a.consents
 }
 
 // PasswordResets returns the configured store of reset requests, or nil when the user provider

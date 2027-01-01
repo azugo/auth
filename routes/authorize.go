@@ -79,7 +79,16 @@ func (h *Handler) authorizeCode(ctx *azugo.Context) {
 		return
 	}
 
-	ctx.RedirectUnsafe(res.Redirect)
+	ctx.RedirectUnsafe(authorizeTarget(ctx, res))
+}
+
+// authorizeTarget returns where res sends the browser, with the app's base path on a local page.
+func authorizeTarget(ctx *azugo.Context, res auth.AuthorizeResult) string {
+	if res.Local {
+		return ctx.BasePath() + res.Redirect
+	}
+
+	return res.Redirect
 }
 
 // authorize implements POST /authorize: the portal's silent re-authentication over the

@@ -39,8 +39,12 @@ type AuthorizationCode struct {
 	CodeChallenge       string
 	CodeChallengeMethod string
 	// DPoPJKT is the dpop_jkt the code is bound to: redemption needs a DPoP proof by that key.
-	DPoPJKT   string
-	ExpiresAt time.Time
+	DPoPJKT string
+	// ConsentID names the user's consent to the third-party client; empty without one.
+	ConsentID string
+	// ContextClaims are the session context values the consent lets the client receive.
+	ContextClaims []string
+	ExpiresAt     time.Time
 	// IssuedTokenID and IssuedTokenExpiresAt identify the JWT access token issued at
 	// redemption so a replay can revoke it. Populated only on the ErrReplayed record.
 	IssuedTokenID        string

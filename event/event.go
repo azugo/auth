@@ -44,6 +44,7 @@ const (
 	TypeAPIKeyCreated          = "apikey.created"
 	TypeAPIKeyRevoked          = "apikey.revoked"
 	TypeAPIKeyRotated          = "apikey.rotated"
+	TypeConsentGranted         = "consent.granted"
 	// TypeAdminDenied is emitted when the admin authorizer refuses a request.
 	TypeAdminDenied = "admin.denied"
 	// TypeAdminFailure is emitted when an administrator's change fails.

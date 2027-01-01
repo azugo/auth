@@ -25,6 +25,9 @@ type OIDCRoutes struct {
 	UserInfo      azugo.RequestHandler // GET /userinfo
 	JWKS          azugo.RequestHandler // GET /.well-known/jwks.json
 	Logout        azugo.RequestHandler // GET /logout (RP-initiated browser logout)
+	// Consent and ResolveConsent are set only when a consent store is configured.
+	Consent        azugo.RequestHandler // GET /authorize/consent
+	ResolveConsent azugo.RequestHandler // POST /authorize/consent
 }
 
 // ExternalRoutes holds the external-provider adapters: the browser redirects are always
@@ -349,6 +352,12 @@ func New(a *auth.Auth, opts ...Option) *Handler {
 	h.OIDC.UserInfo = h.userInfo
 	h.OIDC.Logout = h.logout
 
+	if a.Consent() != nil {
+		h.OIDC.Consent = h.consentPrompt
+		// It reads only the cookie, so an Authorization header must not lift the check.
+		h.OIDC.ResolveConsent = cookieCSRF(loginCSRF(h.resolveConsent))
+	}
+
 	h.Authn.Begin = loginCSRF(h.authnBegin)
 	h.Authn.Finish = loginCSRF(h.authnFinish)
 	h.Authn.LinkFinish = h.authnLinkFinish
@@ -491,6 +500,12 @@ func Bind(r azugo.Router, prefix string, a *auth.Auth, opts ...Option) *Handler 
 
 	g.Get("/authorize", h.OIDC.AuthorizeCode)
 	g.Post("/authorize", h.OIDC.Authorize)
+
+	if h.OIDC.Consent != nil {
+		g.Get("/authorize/consent", h.OIDC.Consent)
+		g.Post("/authorize/consent", h.OIDC.ResolveConsent)
+	}
+
 	g.Post("/token", h.OIDC.Token)
 	g.Post("/revoke", h.OIDC.Revoke)
 	g.Post("/introspect", h.OIDC.Introspect)

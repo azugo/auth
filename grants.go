@@ -14,6 +14,7 @@ import (
 
 	"azugo.io/auth/client"
 	"azugo.io/auth/code"
+	"azugo.io/auth/consent"
 	"azugo.io/auth/contract"
 	"azugo.io/auth/event"
 	"azugo.io/auth/session"
@@ -65,11 +66,20 @@ type AuthorizeRequest struct {
 // AuthorizeResult carries the redirect the caller should perform.
 type AuthorizeResult struct {
 	Redirect string
+	// Local marks Redirect as a path of the app, without its base path.
+	Local bool
 }
 
 // Authorize handles the authorization-code flow: it validates the request, establishes the
 // user from the session cookie, mints a single-use code and returns the redirect.
+//
+// A third-party client the user has not consented to is sent to Configuration.ConsentURI first.
 func (a *Auth) Authorize(ctx context.Context, in AuthorizeRequest) (AuthorizeResult, error) {
+	return a.authorize(ctx, in, nil)
+}
+
+// authorize handles in, resumed with the user's approval unless nil.
+func (a *Auth) authorize(ctx context.Context, in AuthorizeRequest, approval *consentApproval) (AuthorizeResult, error) {
 	cl, err := a.clients.GetClient(ctx, in.ClientID)
 	if err != nil {
 		return AuthorizeResult{}, NewOAuthErrorFrom(err)
@@ -141,6 +151,13 @@ func (a *Auth) Authorize(ctx context.Context, in AuthorizeRequest) (AuthorizeRes
 		return authorizeErrorRedirect(in, ErrCodeInvalidRequest, "client is not allowed to use prompt=none"), nil
 	}
 
+	// A registry that cannot list its clients, or changed since the start, is caught here.
+	if err := a.checkThirdParty(cl); err != nil {
+		a.Log(ctx).Error("client is misconfigured", zap.Error(err))
+
+		return authorizeErrorRedirect(in, ErrCodeServerError, "the request could not be processed"), nil
+	}
+
 	info, sess, claims, err := a.introspect(ctx, in.SessionToken)
 
 	// A session that could not be looked up is not a signed-out user, but one whose user could not
@@ -154,6 +171,16 @@ func (a *Auth) Authorize(ctx context.Context, in AuthorizeRequest) (AuthorizeRes
 	}
 
 	authenticated := err == nil && claims.Type == token.TypeSessionCookie
+
+	// A session a client created before it became a third party is not proof of the user being there.
+	if authenticated {
+		own, err := a.clients.GetClient(ctx, sess.ClientID)
+		if err != nil && !errors.Is(err, client.ErrNotFound) {
+			return a.authorizeFailure(ctx, in, silent, err)
+		}
+
+		authenticated = err == nil && !own.ThirdParty()
+	}
 
 	// An authentication older than max_age needs a fresh login, with ClockSkew covering the login itself.
 	if authenticated && in.MaxAge != "" && time.Since(sess.AuthenticatedAt()) > time.Duration(maxAge)*time.Second+a.config.ClockSkew {
@@ -200,8 +227,44 @@ func (a *Auth) Authorize(ctx context.Context, in AuthorizeRequest) (AuthorizeRes
 		return authorizeErrorRedirect(in, ErrCodeInvalidScope, "requested scope exceeds the granted scope"), nil
 	}
 
+	// An empty approval is not a request for everything.
+	if approval != nil {
+		scope = in.Scope
+	}
+
+	var consentID string
+
 	if cl.ThirdParty() {
-		return authorizeErrorRedirect(in, ErrCodeConsentRequired, "the user has not consented to the client"), nil
+		switch {
+		case approval != nil && !(&consent.Grant{ContextClaims: approval.ContextClaims}).Covers(nil, consentClaims(cl)):
+			// The client was allowed more while the user was deciding.
+			return a.beginConsent(ctx, in, cl, info.ID, sess.ID, approval.Requested)
+		case approval != nil:
+			consentID, err = a.recordConsent(ctx, info.ID, cl.ID, scope, approval)
+			if errors.Is(err, consent.ErrConflict) {
+				// Revoked or answered elsewhere meanwhile.
+				return a.beginConsent(ctx, in, cl, info.ID, sess.ID, approval.Requested)
+			}
+
+			if err != nil {
+				return AuthorizeResult{}, NewOAuthErrorFrom(err)
+			}
+		default:
+			grant, err := a.consents.Lookup(ctx, info.ID, cl.ID)
+			if err != nil && !errors.Is(err, consent.ErrNotFound) {
+				return a.authorizeFailure(ctx, in, silent, err)
+			}
+
+			if err != nil || grant.ID == "" || !grant.Covers(strings.Fields(scope), consentClaims(cl)) || slices.Contains(prompts, promptConsent) {
+				if silent {
+					return authorizeErrorRedirect(in, ErrCodeConsentRequired, "the user has not consented to the client"), nil
+				}
+
+				return a.beginConsent(ctx, in, cl, info.ID, sess.ID, scope)
+			}
+
+			consentID = grant.ID
+		}
 	}
 
 	val, err := newJTI()
@@ -222,6 +285,8 @@ func (a *Auth) Authorize(ctx context.Context, in AuthorizeRequest) (AuthorizeRes
 		CodeChallenge:       in.CodeChallenge,
 		CodeChallengeMethod: in.CodeChallengeMethod,
 		DPoPJKT:             in.DPoPJKT,
+		ConsentID:           consentID,
+		ContextClaims:       consentClaims(cl),
 		ExpiresAt:           time.Now().Add(a.config.CodeTTL),
 	}
 
@@ -326,7 +391,11 @@ func (a *Auth) AuthorizationCodeGrant(ctx context.Context, in AuthorizationCodeG
 	}
 
 	if cl.ThirdParty() {
-		return TokenResult{}, NewOAuthErrorFrom(ErrThirdPartyClient)
+		if err := a.checkConsent(ctx, cl, rec.UserID, rec.Scope, rec.ConsentID); err != nil {
+			return TokenResult{}, err
+		}
+
+		cl = withContextClaims(cl, rec.ContextClaims)
 	}
 
 	if in.RedirectURI != rec.RedirectURI {
@@ -361,7 +430,7 @@ func (a *Auth) AuthorizationCodeGrant(ctx context.Context, in AuthorizationCodeG
 		return TokenResult{}, NewOAuthError(http.StatusBadRequest, ErrCodeInvalidGrant, "session does not meet the required authentication context")
 	}
 
-	at, atID, err := a.issueAccessToken(ctx, sess, cl, rec.Scope, client.GrantTypeAuthorizationCode, jkt, in.BaseURL, in.MountPath)
+	at, atID, err := a.issueAccessToken(ctx, sess, cl, rec.Scope, client.GrantTypeAuthorizationCode, jkt, rec.ConsentID, in.BaseURL, in.MountPath)
 	if err != nil {
 		return TokenResult{}, err
 	}
@@ -462,7 +531,7 @@ func (a *Auth) ClientCredentialsGrant(ctx context.Context, in ClientCredentialsG
 
 // issueAccessToken mints the access token for session, bound to the DPoP key jkt when set,
 // returning the token and its JTI.
-func (a *Auth) issueAccessToken(ctx context.Context, sess *session.Session, cl *client.Client, scope, grantType, jkt, baseURL, mountPath string) (string, string, error) {
+func (a *Auth) issueAccessToken(ctx context.Context, sess *session.Session, cl *client.Client, scope, grantType, jkt, consentID, baseURL, mountPath string) (string, string, error) {
 	if cl.AccessTokenType == client.AccessTokenTypeJWT {
 		if a.keys == nil {
 			return "", "", NewOAuthError(http.StatusInternalServerError, ErrCodeServerError, "no key provider configured")
@@ -477,6 +546,7 @@ func (a *Auth) issueAccessToken(ctx context.Context, sess *session.Session, cl *
 				GrantType: grantType,
 				JKT:       jkt,
 				SessionID: sess.ID,
+				ConsentID: consentID,
 			},
 			baseURL, mountPath)
 	}

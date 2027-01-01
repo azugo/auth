@@ -10,6 +10,7 @@ import (
 
 	"azugo.io/auth/client"
 	"azugo.io/auth/code"
+	"azugo.io/auth/consent"
 	"azugo.io/auth/contract"
 	"azugo.io/auth/event"
 	"azugo.io/auth/mfa"
@@ -1577,16 +1578,22 @@ func TestThirdPartyClientNeedsConsent(t *testing.T) {
 			partner.TrustLevel = level
 			partner.AllowNoPrompt = true
 			partner.GrantTypes = append(partner.GrantTypes, client.GrantTypePassword)
+			partner.AccessTokenType = client.AccessTokenTypeJWT
 
-			a := newGrantsTestAuth(t, nil, nil, portalClient(), partner)
+			priv, pub := genTestRSAKeyPair(t)
+			cfg := validConfig()
+			cfg.Keys = keySetConfig(priv, pub)
+			cfg.ConsentURI = "/consent"
 
-			for _, prompt := range []string{"", "none", "consent"} {
+			a := newGrantsTestAuth(t, cfg, []Option{ConsentStore(consent.NewMemoryStore())}, portalClient(), partner)
+
+			for prompt, want := range map[string]string{"": "/consent?consent=", "consent": "/consent?consent=", "none": "error=consent_required"} {
 				res, err := a.Authorize(ctx, AuthorizeRequest{
 					ResponseType: "code", ClientID: "web", RedirectURI: "https://web.example/callback", Scope: "openid",
 					CodeChallenge: pkceChallenge, CodeChallengeMethod: "S256", Prompt: prompt, SessionToken: login(t, a),
 				})
 				qt.Assert(t, qt.IsNil(err))
-				qt.Check(t, qt.StringContains(res.Redirect, "error=consent_required"))
+				qt.Check(t, qt.StringContains(res.Redirect, want))
 			}
 
 			// Its own sign-in would skip the consent.

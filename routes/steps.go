@@ -1,8 +1,6 @@
 package routes
 
 import (
-	"bytes"
-
 	"azugo.io/auth"
 
 	"azugo.io/azugo"
@@ -11,7 +9,7 @@ import (
 
 // returnTo reads return_to from the query string, or from the body of a plain HTML form.
 func returnTo(ctx *azugo.Context) (string, error) {
-	if !bytes.HasPrefix(ctx.Request().Header.ContentType(), []byte(http.ContentTypeJSON)) {
+	if !ctx.IsContentType(http.ContentTypeJSON) {
 		if v, err := ctx.Form.StringOptional("return_to"); err != nil {
 			return "", err
 		} else if v != nil {
@@ -72,7 +70,7 @@ func (h *Handler) switchSession(ctx *azugo.Context) {
 		return
 	}
 
-	if bytes.HasPrefix(ctx.Request().Header.ContentType(), []byte(http.ContentTypeJSON)) {
+	if ctx.IsContentType(http.ContentTypeJSON) {
 		if len(body) > 0 {
 			if err := ctx.Body.JSON(&selection); err != nil {
 				ctx.Error(err)

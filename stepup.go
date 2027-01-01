@@ -193,11 +193,15 @@ func (a *Auth) RequireStepUp(ctx context.Context, tok, action string) (UserInfo,
 	if tok == "" || strings.HasPrefix(tok, pasetoPrefix) {
 		info, sess, err = a.ownSession(ctx, tok)
 	} else {
-		info, sess, err = a.jwtSession(ctx, tok)
+		info, sess, _, err = a.jwtSession(ctx, tok)
 	}
 
 	if err != nil {
 		return UserInfo{}, err
+	}
+
+	if info.ClientID != sess.ClientID {
+		return UserInfo{}, NewOAuthErrorFrom(ErrFirstPartyRequired)
 	}
 
 	if action != ActionRevokeSession && action != ActionRevokeAPIKey {
@@ -213,29 +217,25 @@ func (a *Auth) RequireStepUp(ctx context.Context, tok, action string) (UserInfo,
 	return info, nil
 }
 
-// jwtSession resolves the active session a JWT access token was issued from to its own client.
-func (a *Auth) jwtSession(ctx context.Context, tok string) (UserInfo, *session.Session, error) {
+// jwtSession resolves the user and active session a JWT access token of any client was issued from.
+func (a *Auth) jwtSession(ctx context.Context, tok string) (UserInfo, *session.Session, token.AccessTokenClaims, error) {
 	claims, err := a.verifyJWTAccessToken(ctx, tok)
 	if err != nil {
-		return UserInfo{}, nil, err
+		return UserInfo{}, nil, token.AccessTokenClaims{}, err
 	}
 
 	if claims.SessionID == "" {
-		return UserInfo{}, nil, NewOAuthErrorFrom(token.ErrInvalidToken)
+		return UserInfo{}, nil, token.AccessTokenClaims{}, NewOAuthErrorFrom(token.ErrInvalidToken)
 	}
 
 	sess, err := a.activeSession(ctx, claims.SessionID)
 	if err != nil {
-		return UserInfo{}, nil, err
-	}
-
-	if sess.ClientID != claims.ClientID {
-		return UserInfo{}, nil, NewOAuthErrorFrom(ErrFirstPartyRequired)
+		return UserInfo{}, nil, token.AccessTokenClaims{}, err
 	}
 
 	info, err := a.users.GetUser(ctx, sess.UserID)
 	if err != nil {
-		return UserInfo{}, nil, NewOAuthErrorFrom(err)
+		return UserInfo{}, nil, token.AccessTokenClaims{}, NewOAuthErrorFrom(err)
 	}
 
 	info.Scope = claims.Scope
@@ -244,7 +244,7 @@ func (a *Auth) jwtSession(ctx context.Context, tok string) (UserInfo, *session.S
 	info.ClientID = claims.ClientID
 	info.Context = sess.Context
 
-	return info, sess, nil
+	return info, sess, claims, nil
 }
 
 // RequireCredentialStepUp checks the session behind any credential - a session cookie, or an

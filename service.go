@@ -473,7 +473,19 @@ func firstParty(claims *token.AccessClaims, sess *session.Session) bool {
 
 // UserInfoClaims resolves the OIDC UserInfo claims a token's granted scope permits.
 func (a *Auth) UserInfoClaims(ctx context.Context, tok string) (UserInfo, error) {
-	info, sess, err := a.IntrospectToken(ctx, tok)
+	var (
+		info   UserInfo
+		sess   *session.Session
+		claims token.AccessTokenClaims
+		err    error
+	)
+
+	if tok == "" || strings.HasPrefix(tok, pasetoPrefix) {
+		info, sess, err = a.IntrospectToken(ctx, tok)
+	} else {
+		info, sess, claims, err = a.jwtSession(ctx, tok)
+	}
+
 	if err != nil {
 		return UserInfo{}, err
 	}
@@ -482,27 +494,41 @@ func (a *Auth) UserInfoClaims(ctx context.Context, tok string) (UserInfo, error)
 		return UserInfo{}, NewOAuthError(http.StatusForbidden, ErrCodeInsufficientScope, "openid scope is required")
 	}
 
-	if info.ClientID != sess.ClientID {
-		cl, err := a.clients.GetClient(ctx, info.ClientID)
-		if err != nil {
-			return UserInfo{}, NewOAuthErrorFrom(err)
-		}
-
-		info.Context = releasedContext(sess, cl)
+	cl, err := a.clients.GetClient(ctx, info.ClientID)
+	if err != nil {
+		return UserInfo{}, NewOAuthErrorFrom(err)
 	}
 
-	if !scopeContains(info.Scope, ScopeProfile) {
+	if cl.ThirdParty() {
+		// A token without a consent is from before the client became a third party.
+		if claims.ConsentID == "" {
+			return UserInfo{}, NewOAuthErrorFrom(ErrThirdPartyClient)
+		}
+
+		if !strings.HasPrefix(claims.ConsentID, oneTimeConsent) {
+			grant, err := a.consents.Lookup(ctx, info.ID, cl.ID)
+			if err != nil {
+				return UserInfo{}, NewOAuthErrorFrom(err)
+			}
+
+			cl = withContextClaims(cl, grant.ContextClaims)
+		}
+	}
+
+	info.Context = releasedContext(sess, cl)
+
+	if !claimReleased(info.Scope, "name") {
 		info.Name = ""
 	}
 
 	// A contact is released only under its OIDC scope.
 	contacts := make(map[string][]Contact, 2)
 
-	if c, ok := info.Contacts[ChannelEmail]; ok && scopeContains(info.Scope, ScopeEmail) {
+	if c, ok := info.Contacts[ChannelEmail]; ok && claimReleased(info.Scope, "email") {
 		contacts[ChannelEmail] = c
 	}
 
-	if c, ok := info.Contacts[ChannelPhone]; ok && scopeContains(info.Scope, ScopePhone) {
+	if c, ok := info.Contacts[ChannelPhone]; ok && claimReleased(info.Scope, "phone_number") {
 		contacts[ChannelPhone] = c
 	}
 
@@ -715,7 +741,7 @@ func (a *Auth) buildLoginResult(ctx context.Context, sess *session.Session, cl *
 			break
 		}
 
-		at, _, err := a.issueAccessToken(ctx, sess, cl, sess.Scope, "", jkt, baseURL, mountPath)
+		at, _, err := a.issueAccessToken(ctx, sess, cl, sess.Scope, "", jkt, "", baseURL, mountPath)
 		if err != nil {
 			return LoginResult{}, err
 		}
@@ -771,9 +797,9 @@ func (a *Auth) issueIDToken(ctx context.Context, sess *session.Session, cl *clie
 }
 
 // releasedContext returns the part of sessions context released to client: all of it to the session's
-// own client, otherwise only the keys cl.ContextClaims lists.
+// own first-party client, otherwise only the keys cl.ContextClaims lists.
 func releasedContext(sess *session.Session, cl *client.Client) map[string]any {
-	if cl.ID == sess.ClientID {
+	if cl.ID == sess.ClientID && !cl.ThirdParty() {
 		return sess.Context
 	}
 

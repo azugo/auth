@@ -108,6 +108,8 @@ type AccessTokenClaims struct {
 	JKT string
 	// SessionID is the session the token was issued from (sid), empty for client credentials.
 	SessionID string
+	// ConsentID names the user's consent a third-party client got the token with.
+	ConsentID string
 }
 
 // SignAccessToken mints a signed JWT access token using signingKey.
@@ -140,6 +142,10 @@ func SignAccessToken(signingKey SigningKey, claims AccessTokenClaims) (string, e
 
 	if claims.SessionID != "" {
 		m["sid"] = claims.SessionID
+	}
+
+	if claims.ConsentID != "" {
+		m["consent_id"] = claims.ConsentID
 	}
 
 	return sign(signingKey, accessTokenType, m)
@@ -185,6 +191,7 @@ func VerifyAccessToken(set *KeySet, tok string) (AccessTokenClaims, error) {
 	out.ACR, _ = claims["acr"].(string)
 	out.GrantType, _ = claims["gty"].(string)
 	out.SessionID, _ = claims["sid"].(string)
+	out.ConsentID, _ = claims["consent_id"].(string)
 
 	if amr, ok := claims["amr"].([]any); ok {
 		for _, v := range amr {

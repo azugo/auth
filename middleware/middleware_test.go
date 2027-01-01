@@ -52,6 +52,12 @@ func testConfig() *auth.Configuration {
 func newTestAuthWithConfig(t *testing.T, cfg *auth.Configuration, cl *client.Client, opts ...auth.Option) *auth.Auth {
 	t.Helper()
 
+	return newTestAuthWithRegistry(t, cfg, client.NewMemoryRegistry(cl), opts...)
+}
+
+func newTestAuthWithRegistry(t *testing.T, cfg *auth.Configuration, registry client.Registry, opts ...auth.Option) *auth.Auth {
+	t.Helper()
+
 	app := core.New()
 
 	conf := config.New()
@@ -61,7 +67,7 @@ func newTestAuthWithConfig(t *testing.T, cfg *auth.Configuration, cl *client.Cli
 
 	users := stubUsers{info: auth.UserInfo{ID: "u1", Name: "Alice", Scope: "openid"}}
 
-	a, err := auth.New(app, cfg, users, session.NewMemoryStore(), client.NewMemoryRegistry(cl), opts...)
+	a, err := auth.New(app, cfg, users, session.NewMemoryStore(), registry, opts...)
 	qt.Assert(t, qt.IsNil(err))
 
 	return a

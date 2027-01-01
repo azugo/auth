@@ -19,6 +19,25 @@ const (
 	ScopeOfflineAccess = contract.ScopeOfflineAccess
 )
 
+// scopeClaims are the user's OIDC claims each scope releases, as /userinfo answers them.
+var scopeClaims = map[string][]string{
+	ScopeOpenID:  {"sub"},
+	ScopeProfile: {"name"},
+	ScopeEmail:   {"email", "email_verified"},
+	ScopePhone:   {"phone_number", "phone_number_verified"},
+}
+
+// claimReleased reports whether scope releases the OIDC claim name.
+func claimReleased(scope, name string) bool {
+	for s := range strings.FieldsSeq(scope) {
+		if slices.Contains(scopeClaims[s], name) {
+			return true
+		}
+	}
+
+	return false
+}
+
 // scopeContains reports whether value is one of scope's space-separated fields.
 func scopeContains(scope, value string) bool {
 	for scope != "" {

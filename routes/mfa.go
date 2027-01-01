@@ -1,8 +1,6 @@
 package routes
 
 import (
-	"bytes"
-
 	"azugo.io/auth"
 	"azugo.io/auth/mfa"
 
@@ -25,7 +23,7 @@ type stepInput struct {
 func readStepInput(ctx *azugo.Context) (stepInput, error) {
 	var in stepInput
 
-	if bytes.HasPrefix(ctx.Request().Header.ContentType(), []byte(http.ContentTypeJSON)) {
+	if ctx.IsContentType(http.ContentTypeJSON) {
 		body, err := ctx.Body.Bytes()
 		if err != nil {
 			return in, err

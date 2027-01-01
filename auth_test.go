@@ -2,16 +2,19 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"azugo.io/auth/client"
+	"azugo.io/auth/consent"
 	"azugo.io/auth/contract"
 	"azugo.io/auth/session"
 	"azugo.io/auth/token"
 
 	"azugo.io/core"
 	"azugo.io/core/config"
+	"azugo.io/core/paginator"
 	"github.com/go-quicktest/qt"
 	"github.com/spf13/viper"
 )
@@ -251,4 +254,81 @@ func TestPasswordlessProviderHasNoPasswordLogin(t *testing.T) {
 	// Password features without a way to check passwords are a configuration error.
 	_, err = New(newApp(t), validConfig(), passwordlessRegisterer{}, session.NewMemoryStore(), client.NewMemoryRegistry(cl))
 	qt.Check(t, qt.ErrorMatches(err, ".*require a user provider implementing PasswordAuthenticator"))
+}
+
+func TestNewRefusesMisconfiguredThirdPartyClient(t *testing.T) {
+	jwt := codeClient()
+	jwt.TrustLevel = client.TrustLevelThirdParty
+	jwt.AccessTokenType = client.AccessTokenTypeJWT
+
+	opaque := *jwt
+	opaque.AccessTokenType = client.AccessTokenTypeIntrospect
+
+	machine := &client.Client{ID: "job", SecretHash: "x", GrantTypes: []string{client.GrantTypeClientCredentials}, TrustLevel: client.TrustLevelThirdParty}
+
+	store := ConsentStore(consent.NewMemoryStore())
+	keys := KeyProvider(fakeKeyProvider{})
+
+	for name, tc := range map[string]struct {
+		client *client.Client
+		page   string
+		opts   []Option
+		want   string
+	}{
+		"complete":         {jwt, "/consent", []Option{store, keys}, ""},
+		"no consent store": {jwt, "/consent", []Option{keys}, ".*requires a consent store"},
+		"no consent page":  {jwt, "", []Option{store, keys}, ".*requires a consent page"},
+		"opaque tokens":    {&opaque, "/consent", []Option{store, keys}, ".*requires JWT access tokens"},
+		"no keys":          {jwt, "/consent", []Option{store}, ".*requires a key provider"},
+		"first party":      {codeClient(), "", nil, ""},
+		"no users":         {machine, "", nil, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := validConfig()
+			cfg.ConsentURI = tc.page
+
+			a, err := New(newApp(t), cfg, stubUsers{}, session.NewMemoryStore(), client.NewMemoryRegistry(portalClient(), tc.client), tc.opts...)
+			if tc.want != "" {
+				qt.Assert(t, qt.ErrorMatches(err, tc.want))
+
+				return
+			}
+
+			qt.Assert(t, qt.IsNil(err))
+			qt.Check(t, qt.Equals(a.Consent() != nil, tc.opts != nil))
+		})
+	}
+}
+
+// unlistedRegistry hides that its registry can list clients.
+type unlistedRegistry struct {
+	client.Registry
+}
+
+func TestAuthorizeRefusesMisconfiguredThirdPartyClient(t *testing.T) {
+	cl := codeClient()
+	cl.TrustLevel = client.TrustLevelThirdParty
+
+	a, err := New(newApp(t), validConfig(), stubUsers{}, session.NewMemoryStore(), unlistedRegistry{client.NewMemoryRegistry(cl)})
+	qt.Assert(t, qt.IsNil(err))
+
+	res, err := a.Authorize(context.Background(), AuthorizeRequest{
+		ResponseType: "code", ClientID: "web", RedirectURI: "https://web.example/callback", CodeChallenge: pkceChallenge, CodeChallengeMethod: "S256",
+	})
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.StringContains(res.Redirect, "error=server_error"))
+}
+
+// downRegistry cannot be read before the app starts.
+type downRegistry struct {
+	client.Registry
+}
+
+func (downRegistry) ListClients(context.Context, *paginator.Paginator) ([]*client.Client, *paginator.Paginator, error) {
+	return nil, nil, errors.New("not connected")
+}
+
+func TestNewToleratesUnreachableRegistry(t *testing.T) {
+	_, err := New(newApp(t), validConfig(), stubUsers{}, session.NewMemoryStore(), downRegistry{client.NewMemoryRegistry(codeClient())})
+	qt.Check(t, qt.IsNil(err))
 }

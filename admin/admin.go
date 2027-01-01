@@ -41,7 +41,7 @@ type Admin struct {
 	state     UserStateDirectory
 	locker    UserLocker
 	forcer    PasswordResetForcer
-	clients   ClientLister
+	clients   client.Lister
 	// auditReads emits admin.read for every successful read.
 	auditReads bool
 }
@@ -78,7 +78,7 @@ func New(a *auth.Auth, opts ...Option) (*Admin, error) {
 	adm.state, _ = a.Users().(UserStateDirectory)
 	adm.locker, _ = a.Users().(UserLocker)
 	adm.forcer, _ = a.Users().(PasswordResetForcer)
-	adm.clients, _ = a.Clients().(ClientLister)
+	adm.clients, _ = a.Clients().(client.Lister)
 
 	return adm, nil
 }

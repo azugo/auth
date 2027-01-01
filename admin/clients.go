@@ -8,12 +8,6 @@ import (
 	"azugo.io/core/paginator"
 )
 
-// ClientLister is an optional client.Registry extension for listing the registered clients.
-type ClientLister interface {
-	// ListClients returns the registered clients; a nil page returns all of them.
-	ListClients(ctx context.Context, page *paginator.Paginator) (clients []*client.Client, pages *paginator.Paginator, err error)
-}
-
 // ListClients returns the registered clients with their secret hashes removed.
 func (op *Operator) ListClients(ctx context.Context, page *paginator.Paginator) ([]*client.Client, *paginator.Paginator, error) {
 	if op.adm.clients == nil {

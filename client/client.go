@@ -5,6 +5,8 @@ package client
 import (
 	"context"
 	"slices"
+
+	"azugo.io/core/paginator"
 )
 
 // AuthMethodPassword is the method name for internal username/password login.
@@ -195,6 +197,13 @@ func (c *Client) Confidential() bool {
 // Registry provides OAuth client metadata.
 type Registry interface {
 	GetClient(ctx context.Context, clientID string) (*Client, error)
+}
+
+// Lister is an optional Registry extension listing the registered clients, for the admin surface
+// and so auth.New can refuse a misconfigured one.
+type Lister interface {
+	// ListClients returns the registered clients; a nil page returns all of them.
+	ListClients(ctx context.Context, page *paginator.Paginator) (clients []*Client, pages *paginator.Paginator, err error)
 }
 
 // DPoPRequired reports whether the client gets only DPoP-bound tokens; an unknown policy fails closed.

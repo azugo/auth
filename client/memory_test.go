@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"azugo.io/core/paginator"
 	"github.com/go-quicktest/qt"
 )
 
@@ -38,4 +39,26 @@ func TestMemoryRegistryStoresCopy(t *testing.T) {
 	got, err := reg.GetClient(context.Background(), "portal")
 	qt.Assert(t, qt.IsNil(err))
 	qt.Check(t, qt.Equals(got.Name, "Portal"))
+}
+
+func TestMemoryRegistryListsClients(t *testing.T) {
+	r := NewMemoryRegistry(&Client{ID: "b"}, &Client{ID: "a", Name: "A"})
+
+	clients, pages, err := r.ListClients(context.Background(), nil)
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.HasLen(clients, 2))
+	qt.Check(t, qt.Equals(pages.Total(), 2))
+
+	paged, _, err := r.ListClients(context.Background(), paginator.New(2, 1, 2))
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.HasLen(paged, 1))
+	qt.Check(t, qt.Equals(paged[0].ID, "b"))
+	qt.Check(t, qt.Equals(clients[0].ID, "a"))
+
+	// The registry does not share its state.
+	clients[0].Name = "changed"
+
+	got, err := r.GetClient(context.Background(), "a")
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.Equals(got.Name, "A"))
 }

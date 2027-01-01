@@ -48,9 +48,13 @@ type Configuration struct {
 	// switch or re-authentication.
 	SessionIdleTTL time.Duration `mapstructure:"session_idle_ttl" validate:"omitempty,gtfield=AccessTokenTTL"`
 	CodeTTL        time.Duration `mapstructure:"code_ttl"` // authorization-code lifetime; default: 60s
-	// PendingTTL bounds a login, or a session switch, waiting on its steps, and its step token.
+	// PendingTTL bounds a login, or a session switch, waiting on its steps, and its step token, and
+	// an authorization request waiting for the user's consent.
 	// Default 30m, so a mailed verification code can arrive meanwhile.
 	PendingTTL time.Duration `mapstructure:"pending_ttl"`
+	// ConsentURI is the app's page, a local path or an absolute URL, that asks the user to approve a
+	// third-party client; it is opened with the request's handle in the consent query parameter.
+	ConsentURI string `mapstructure:"consent_uri"`
 	// ExternalStateTTL bounds one external IdP round-trip, from redirect to callback.
 	ExternalStateTTL time.Duration `mapstructure:"external_state_ttl"`
 	// AuthenticatorStateTTL bounds one passwordless sign-in, from begin to finish. Default 15m.
@@ -273,6 +277,7 @@ func (c *Configuration) Bind(prefix string, v *viper.Viper) {
 	_ = v.BindEnv(prefix+".session_ttl", "AUTH_SESSION_TTL")
 	_ = v.BindEnv(prefix+".session_idle_ttl", "AUTH_SESSION_IDLE_TTL")
 	_ = v.BindEnv(prefix+".code_ttl", "AUTH_CODE_TTL")
+	_ = v.BindEnv(prefix+".consent_uri", "AUTH_CONSENT_URI")
 	_ = v.BindEnv(prefix+".external_state_ttl", "AUTH_EXTERNAL_STATE_TTL")
 	_ = v.BindEnv(prefix+".password_reset_ttl", "AUTH_PASSWORD_RESET_TTL")
 	_ = v.BindEnv(prefix+".contact_verification_ttl", "AUTH_CONTACT_VERIFICATION_TTL")

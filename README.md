@@ -124,13 +124,33 @@ v4.local tokens.
   you operate, `third_party` for one you do not control. A third-party client cannot sign users in
   itself or register them (no password, passwordless or external sign-in, no `/methods`), and
   sessions it had before being marked so stop refreshing and its users' API keys stop working. Such a
-  session cannot read or change the account through this library, only sign out and revoke sessions
-  and API keys. It gets users only through
-  `GET /authorize`, which answers `consent_required` until the consent flow is implemented.
+  session cannot read or change the account through this library or be used at `GET /authorize`, only
+  sign out and revoke sessions and API keys. It gets users only through `GET /authorize`, with their consent.
+  Third-party clients need `auth.ConsentStore(store)` (a `consent.Store`; `consent.NewMemoryStore()`
+  for development), `AUTH_CONSENT_URI`, `AccessTokenType` `jwt` and signing keys. `auth.New` refuses to start otherwise
+  when the client registry implements `client.Lister`; `GET /authorize` answers `server_error` for
+  such a client in any case. None of this is asked of a client without the `authorization_code` grant.
+* Consent page: when no remembered consent covers a third-party client's request, `GET /authorize`
+  redirects the signed-in browser to `AUTH_CONSENT_URI` with `?consent=<handle>`.
+  `GET /authorize/consent?consent=<handle>` answers what the client asks for: `client_id`,
+  `client_name`, `redirect_uri`, `scopes` (each with the `claims` it releases) and
+  `context_claims` (every session context value the client may receive, set or not; a longer
+  `Client.ContextClaims` asks again). `POST /authorize/consent` takes `consent`, `approve`, `scopes` (all or some of
+  them) and `remember`, and answers `{"redirect_to"}`, back to the client with a code or
+  `access_denied`; a plain HTML form (`scope` fields, `approve=true`, `remember=true`) is
+  redirected. Without `remember` the approval counts once. A handle works once, only for the
+  session it was issued to and for `AUTH_PENDING_TTL`; `openid` is always part of an approval.
+  Your page should refuse to be framed. A client on another site needs `AUTH_SAME_SITE=lax`, or
+  the browser arrives without its session cookie. The client's JWT access token names
+  the consent (`consent_id`), so `GET /userinfo`, `POST /introspect` and `middleware.Auth` refuse it
+  once the consent is revoked or narrowed; an approval without `remember` cannot be revoked and ends
+  with the token. A custom `consent.Store` and `code.Store` must keep every field, and
+  `consent.Store.Grant` must refuse a stale `Version` with `consent.ErrConflict`. Its `sub` is still the user ID, the same for every client.
 * `prompt` at `GET /authorize`: `none` answers `login_required` to the client instead of a login
   page and needs `Client.AllowNoPrompt`; `login` and `select_account` need a login completed, or a
   re-authentication made, within the last minute, so returning to the same URL after the login succeeds;
-  `consent` changes nothing for a client that needs no consent. `request` and `request_uri` are
+  `consent` asks a third-party client's user again and changes nothing for a client that needs no
+  consent; `none` answers `consent_required` when consent is missing. `request` and `request_uri` are
   refused as unsupported.
 * WebAuthn as a second factor: import `azugo.io/auth/mfa/webauthn` and add an `mfa_methods` entry
   with driver `webauthn` and the config keys `rp_id`, `origins`, optional `rp_name` and
@@ -187,7 +207,12 @@ issuer identifier (`aud`).
   discovery document still reports correct URLs.
 * `azugo.io/auth/middleware` - `middleware.Auth(a, ...)` resolves `ctx.User()` from the
   `Authorization` header (and, with `middleware.Cookie()`, the session cookie) and answers a
-  credential failing its DPoP binding with the RFC 9449 `WWW-Authenticate: DPoP` challenge;
+  credential failing its DPoP binding with the RFC 9449 `WWW-Authenticate: DPoP` challenge. It
+  treats a user's token held by a third-party client as anonymous, unless
+  `middleware.Audience(...)` names the client or `middleware.ThirdPartyClients()` allows them all,
+  and answers a server error when the client registry fails;
+  such routes must check the token's scope, and the admin API never accepts one.
+  `middleware.Introspection` cannot tell these clients apart, so name the accepted ones there;
   `middleware.DPoP(a)` does just the latter for handlers that read the token themselves through
   `a.ReadSessionToken(ctx)`, which extracts the credential without checking its binding
   (`routes.Bind` mounts it; a `Handler` mounted manually needs it in front; an app that also
@@ -222,7 +247,7 @@ issuer identifier (`aud`).
   `admin.Scopes{admin.ActionListUsers: "admin:read", admin.ActionDisableUser: "admin", ...}`
   requires a scope per action and denies the ones it does not list; an
   endpoint is mounted only when its store or `UserDirectory` / `UserStateDirectory` /
-  `UserLocker` / `PasswordResetForcer` / `PasswordResetter` / `ClientLister` capability is present.
+  `UserLocker` / `PasswordResetForcer` / `PasswordResetter` / `client.Lister` capability is present.
   `POST /users/{id}/password-reset` sends the user a reset link (`a.DeliverPasswordReset`; link
   methods only, the reset is never shown to the admin) and `GET /users/{id}/security` answers
   `a.AccountSecurity(ctx, userID)`: password state (with an `auth.PasswordHolder` user provider),
@@ -279,7 +304,8 @@ See `_examples/portal` for a complete server-side-rendered app wiring all of the
     must identify the session it is ending.
 * `AUTH_ACCESS_TOKEN_TTL` - Access token lifetime. Default `20m`.
 * `AUTH_PENDING_TTL` - How long a login, or a session switch, may wait on its steps (MFA,
-  contact verification, app steps), and the lifetime of its step token. Default `30m`.
+  contact verification, app steps), and the lifetime of its step token; also how long an
+  authorization request waits for the user's consent. Default `30m`.
 * `AUTH_SESSION_TTL` - Session lifetime. Default `8h`.
 * `AUTH_SESSION_IDLE_TTL` - Ends an active session after this long without activity; must
   exceed `AUTH_ACCESS_TOKEN_TTL`. Default unset (no idle limit). Activity is a login, refresh,
@@ -289,6 +315,8 @@ See `_examples/portal` for a complete server-side-rendered app wiring all of the
   (throttled to about once a minute). The idle deadline is written at most once per tenth of
   the TTL, so a session may end up to that much early. A client that refreshes or polls on a
   timer keeps its session alive.
+* `AUTH_CONSENT_URI` - Your page that asks the user to approve a third-party client, a local path
+  (without the app's base path, which is added) or an absolute URL. Required with third-party clients.
 * `AUTH_CODE_TTL` - Authorization-code lifetime. Default `60s`.
 * `AUTH_EXTERNAL_STATE_TTL` - Time a user has to complete an external IdP round-trip, from redirect
   to callback. Default `15m`.

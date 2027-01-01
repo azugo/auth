@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"azugo.io/auth/client"
+	"azugo.io/auth/consent"
 	"azugo.io/auth/contract"
 	"azugo.io/auth/event"
 	"azugo.io/auth/mfa"
@@ -1313,10 +1314,14 @@ func TestThirdPartyClientCannotRegisterUsers(t *testing.T) {
 	cl := mfaClient(client.MFAPolicyDisabled)
 	cl.RegistrationPolicy = client.RegistrationPolicyRequireLogin
 	cl.TrustLevel = client.TrustLevelThirdParty
+	cl.AccessTokenType = client.AccessTokenTypeJWT
 
 	users := newAccountUsers()
+	cfg := validConfig()
+	cfg.ConsentURI = "/consent"
 
-	a, err := New(newApp(t), validConfig(), users, session.NewMemoryStore(), client.NewMemoryRegistry(cl), PasswordResetRegistry(users.resetMethods()))
+	a, err := New(newApp(t), cfg, users, session.NewMemoryStore(), client.NewMemoryRegistry(cl), PasswordResetRegistry(users.resetMethods()),
+		ConsentStore(consent.NewMemoryStore()), KeyProvider(fakeKeyProvider{}))
 	qt.Assert(t, qt.IsNil(err))
 
 	_, err = a.Register(context.Background(), RegisterRequest{Credentials: ClientCredentials{ClientID: "spa"}, Username: "new", Password: "correct horse"})

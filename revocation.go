@@ -13,6 +13,7 @@ import (
 	"azugo.io/auth/token"
 
 	"azugo.io/core/http"
+	"go.uber.org/zap"
 )
 
 // pasetoPrefix identifies the opaque PASETO tokens this library issues; anything else
@@ -228,6 +229,17 @@ func (a *Auth) Introspect(ctx context.Context, in IntrospectRequest) (Introspect
 		return IntrospectionResponse{}, nil
 	}
 
+	if claims.ConsentID != "" {
+		ok, err := a.consentStands(ctx, claims.ClientID, claims.Subject, claims.Scope, claims.ConsentID)
+		if err != nil {
+			return IntrospectionResponse{}, NewOAuthErrorFrom(err)
+		}
+
+		if !ok {
+			return IntrospectionResponse{}, nil
+		}
+	}
+
 	return IntrospectionResponse{
 		Active:       true,
 		Scope:        claims.Scope,
@@ -286,6 +298,19 @@ func (a *Auth) verifyJWTAccessToken(ctx context.Context, tok string) (token.Acce
 
 	if denied, err := a.denied.Denied(ctx, claims.TokenID); err != nil || denied {
 		return token.AccessTokenClaims{}, NewOAuthErrorFrom(token.ErrInvalidToken)
+	}
+
+	if claims.ConsentID != "" {
+		ok, err := a.consentStands(ctx, claims.ClientID, claims.Subject, claims.Scope, claims.ConsentID)
+		if err != nil {
+			a.Log(ctx).Error("failed to check the consent of a token", zap.Error(err))
+
+			return token.AccessTokenClaims{}, NewOAuthErrorFrom(err)
+		}
+
+		if !ok {
+			return token.AccessTokenClaims{}, NewOAuthErrorFrom(token.ErrInvalidToken)
+		}
 	}
 
 	return claims, nil

@@ -123,7 +123,7 @@ func (d directoryUsers) RequirePasswordChange(_ context.Context, userID string) 
 	return nil
 }
 
-// listingRegistry adds ClientLister to the memory registry.
+// listingRegistry replaces the listing of the memory registry.
 type listingRegistry struct {
 	*client.MemoryRegistry
 
@@ -132,6 +132,11 @@ type listingRegistry struct {
 
 func (r listingRegistry) ListClients(context.Context, *paginator.Paginator) ([]*client.Client, *paginator.Paginator, error) {
 	return r.clients, paginator.New(len(r.clients), 100, 1), nil
+}
+
+// unlistedRegistry hides that its registry can list clients.
+type unlistedRegistry struct {
+	client.Registry
 }
 
 type events struct {
@@ -240,7 +245,7 @@ func TestAsRequiresActor(t *testing.T) {
 }
 
 func TestNewDetectsCapabilities(t *testing.T) {
-	a := newTestAuth(t, newStubUsers(), session.NewMemoryStore(), client.NewMemoryRegistry(testClient()))
+	a := newTestAuth(t, newStubUsers(), session.NewMemoryStore(), unlistedRegistry{client.NewMemoryRegistry(testClient())})
 
 	op := operator(t, a)
 

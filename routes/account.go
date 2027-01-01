@@ -1,7 +1,6 @@
 package routes
 
 import (
-	"bytes"
 	"strings"
 	"time"
 
@@ -53,7 +52,7 @@ func (in accountInput) resetToken(ctx *azugo.Context) string {
 func (h *Handler) readAccountInput(ctx *azugo.Context) (accountInput, auth.ClientCredentials, error) {
 	var in accountInput
 
-	if bytes.HasPrefix(ctx.Request().Header.ContentType(), []byte(http.ContentTypeJSON)) {
+	if ctx.IsContentType(http.ContentTypeJSON) {
 		body, err := ctx.Body.Bytes()
 		if err != nil {
 			return in, auth.ClientCredentials{}, err
