@@ -44,6 +44,10 @@ func Init(a *portal.App) error {
 	a.Get("/rules", r.rulesPage)
 	a.Post("/rules", r.acceptRules)
 	a.Post("/logout", r.logout)
+	a.Get("/consent", middleware.SecurityHeaders(r.consentPage))
+	a.Get("/partner", r.partnerPage)
+	a.Get("/partner/login", middleware.SecurityHeaders(r.partnerLogin))
+	a.Get(portal.PartnerCallbackPath, middleware.SecurityHeaders(r.partnerCallback))
 
 	sessions := a.Group("/sessions")
 	sessions.Use(middleware.RequireAuth(middleware.RedirectTo("/login"), middleware.ReturnTo()))

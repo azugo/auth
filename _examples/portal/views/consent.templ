@@ -1,0 +1,43 @@
+package views
+
+import (
+	"strings"
+
+	"azugo.io/auth"
+)
+
+// Consent asks the user to approve what a third-party client requests.
+templ Consent(handle string, prompt auth.ConsentPrompt) {
+	@layout("Allow access?") {
+		<p><strong>{ prompt.ClientName }</strong> asks for access to your account.</p>
+		<form method="post" action="/auth/authorize/consent">
+			<input type="hidden" name="consent" value={ handle }/>
+			<fieldset>
+				<legend>It will receive</legend>
+				for _, s := range prompt.Scopes {
+					if s.Name == auth.ScopeOpenID {
+						<input type="hidden" name="scope" value={ s.Name }/>
+						<label><input type="checkbox" checked disabled/> Your user ID (always shared)</label>
+					} else {
+						<label>
+							<input type="checkbox" name="scope" value={ s.Name } checked/>
+							{ s.Name }
+							if len(s.Claims) > 0 {
+								({ strings.Join(s.Claims, ", ") })
+							}
+						</label>
+					}
+				}
+			</fieldset>
+			if len(prompt.ContextClaims) > 0 {
+				<p>It also receives from your sign-in: { strings.Join(prompt.ContextClaims, ", ") }.</p>
+			}
+			<label><input type="checkbox" name="remember" value="true"/> Remember my answer</label>
+			<div class="actions">
+				<button type="submit" name="approve" value="true">Allow</button>
+				<button type="submit" name="approve" value="false" class="danger">Deny</button>
+			</div>
+		</form>
+		<p>You will return to <code>{ prompt.RedirectURI }</code>.</p>
+	}
+}

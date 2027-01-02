@@ -1,0 +1,52 @@
+package views
+
+import (
+	"fmt"
+
+	"azugo.io/auth"
+)
+
+// Partner renders the start page of the partner demo.
+templ Partner() {
+	@layout("Example Partner") {
+		<p>This page plays the app of another company that lets its users sign in with the portal.</p>
+		@partnerLinks()
+	}
+}
+
+// PartnerRefused tells that the portal returned an error instead of a code.
+templ PartnerRefused(code string) {
+	@layout("Example Partner") {
+		if code == string(auth.ErrCodeAccessDenied) {
+			<p>You did not allow access, so the partner learned nothing about you.</p>
+		} else {
+			<p>The portal refused the sign-in: <code>{ code }</code></p>
+		}
+		@partnerLinks()
+	}
+}
+
+// PartnerSignedIn lists what the partner learned about the user.
+templ PartnerSignedIn(scope string, info auth.UserInfo) {
+	@layout("Example Partner") {
+		<p>Signed in. The partner now knows:</p>
+		<table>
+			<tr><th>User ID</th><td>{ info.ID }</td></tr>
+			<tr><th>Approved scope</th><td>{ scope }</td></tr>
+			if info.Name != "" {
+				<tr><th>Name</th><td>{ info.Name }</td></tr>
+			}
+			if email, ok := info.PreferredContact(auth.ChannelEmail); ok {
+				<tr><th>Email</th><td>{ email.Address }</td></tr>
+			}
+			for name, v := range info.Context {
+				<tr><th>{ name }</th><td>{ fmt.Sprint(v) }</td></tr>
+			}
+		</table>
+		@partnerLinks()
+	}
+}
+
+templ partnerLinks() {
+	<p><a href="/partner/login">Sign in with the portal</a> | <a href="/partner/login?prompt=consent">Sign in and ask me again</a> | <a href="/">Back to the portal</a></p>
+}

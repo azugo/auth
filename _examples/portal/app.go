@@ -7,6 +7,7 @@ import (
 	"azugo.io/auth/authn"
 	"azugo.io/auth/authn/passkey"
 	"azugo.io/auth/client"
+	"azugo.io/auth/consent"
 	"azugo.io/auth/mfa"
 	_ "azugo.io/auth/mfa/recovery" // registers the "recovery" (backup codes) MFA driver
 	_ "azugo.io/auth/mfa/totp"     // registers the "totp" MFA driver
@@ -40,13 +41,13 @@ func New(cmd *cobra.Command, version string) (*App, error) {
 		return nil, err
 	}
 
-	clients := client.NewMemoryRegistry(&client.Client{
+	clients := newClients(&client.Client{
 		ID:                      "portal",
 		Name:                    "Example Portal",
 		Public:                  true,
 		AllowNoPrompt:           true,
 		GrantTypes:              []string{client.GrantTypePassword},
-		Scopes:                  []string{"openid", "profile", "admin"},
+		Scopes:                  []string{"openid", "profile", "email", "admin"},
 		AllowedAuthMethods:      []string{client.AuthMethodPassword, passkey.DriverName},
 		ResponseMode:            client.ResponseModeRedirect,
 		TokenEndpointAuthMethod: client.TokenEndpointAuthNone,
@@ -82,6 +83,7 @@ func New(cmd *cobra.Command, version string) (*App, error) {
 		auth.CookieScopeToBasePath(),
 		auth.MFAStore(mfa.NewMemoryStore()),
 		auth.APIKeyStore(apikey.NewMemoryStore()),
+		auth.ConsentStore(consent.NewMemoryStore()),
 		auth.AuthenticatorStore(authn.NewMemoryStore()),
 		auth.LoginSteps(NewRules()),
 	)

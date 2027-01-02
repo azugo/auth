@@ -44,6 +44,25 @@ curl -H "Authorization: Bearer <token>" http://localhost:8080/api/me
 
 Keys are kept in memory and are gone after a restart.
 
+## Third-party clients and consent
+
+`/partner` plays the app of another company that signs users in with the portal. Its client is
+registered as `third_party`, so `/auth/authorize` sends the browser to the portal's `/consent`
+page first, after a sign-in if needed. There the user picks what to share and may have the
+answer remembered; the partner page then shows what the partner learned. With a remembered
+answer the next sign-in skips the page, unless it asks for more or "Sign in and ask me again"
+is used.
+
+`routes/consent.go` and `views/consent.templ` are the consent page, a plain form posted to the
+library's `/auth/authorize/consent`. `routes/partner.go` is the partner's side: it calls the
+service tier directly, where a real partner calls `/auth/token` and `/auth/userinfo` from its
+own server.
+
+The partner's redirect URI follows the address the portal is opened at (`partner.go`), because the
+portal serves the partner itself; a real client registers fixed ones. Consents are kept in memory
+(`consent.NewMemoryStore()`), so a restart forgets them. A partner on another site also needs
+`AUTH_SAME_SITE=lax`.
+
 ## Passkeys
 
 The sign-in page offers "Sign in with a passkey" next to the password form, and signed-in

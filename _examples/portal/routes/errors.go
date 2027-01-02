@@ -63,6 +63,13 @@ func errorMessage(err error, invalid string) string {
 // errorPage is the router's ErrorHandler: it renders the generic error page for portal pages;
 // the auth and API endpoints keep their JSON errors.
 func (r *router) errorPage(ctx *azugo.Context, err error) bool {
+	// A client sent the browser to sign in; the same request continues after the login.
+	if ctx.Method() == http.MethodGet && ctx.RouterPath() == "/auth/authorize" && errors.Is(err, auth.ErrLoginRequired) {
+		ctx.Redirect(pageURL("/login", "/auth/authorize?"+string(ctx.Request().URI().QueryString())))
+
+		return true
+	}
+
 	if err == nil || strings.HasPrefix(ctx.Path(), "/auth/") || strings.HasPrefix(ctx.Path(), "/api/") || ctx.AcceptsExplicit(http.ContentTypeJSON) {
 		return false
 	}
